@@ -8,6 +8,106 @@ const INITIAL_KEYFRAMES = [
 ];
 const WINDOW_SIZE_STORAGE_KEY = "comfyui_3d_camera_studio_window_size_v7";
 const DEFAULT_WINDOW_SIZE = [700, 780];
+const STUDIO_ROOT_CLASS = "c3d-studio-root";
+const STUDIO_MIN_WIDTH = 460;
+const STUDIO_MIN_HEIGHT = 360;
+
+function isSizeArrayLike(val) {
+    return val != null && typeof val.length === "number" && val.length >= 2;
+}
+
+function isVueNodesMode(el = null) {
+    try {
+        if (el && typeof el.closest === "function" && el.closest(".lg-node-widget, .lg-node")) {
+            return true;
+        }
+        if (app.extensionManager?.setting?.get?.("Comfy.VueNodes.Enabled")) {
+            return true;
+        }
+    } catch (_) {}
+    return false;
+}
+
+function sanitizeNullNodeProps(node) {
+    if (!node?.properties || typeof node.properties !== "object") return;
+    for (const key of ["aux_id", "cnr_id", "ver"]) {
+        if (node.properties[key] === null) {
+            delete node.properties[key];
+        }
+    }
+}
+
+function ensureStudioLayoutStyles() {
+    if (document.getElementById("c3d-studio-layout-styles")) return;
+    const style = document.createElement("style");
+    style.id = "c3d-studio-layout-styles";
+    style.textContent = `
+        /* Nodes 2.0 (Vue) wrapper stretching */
+        .lg-node-widgets:has(.${STUDIO_ROOT_CLASS}) {
+            flex: 1 1 0% !important;
+            min-height: 0 !important;
+            display: flex !important;
+            flex-direction: column !important;
+        }
+        .lg-node-widget:has(.${STUDIO_ROOT_CLASS}) {
+            flex: 1 1 0% !important;
+            min-height: ${STUDIO_MIN_HEIGHT}px !important;
+            height: auto !important;
+            max-height: none !important;
+            width: 100% !important;
+            display: flex !important;
+            flex-direction: column !important;
+            align-items: stretch !important;
+            justify-content: flex-start !important;
+            align-self: stretch !important;
+            margin-right: 0 !important;
+        }
+        .lg-node-widget:has(.${STUDIO_ROOT_CLASS}) *:has(.${STUDIO_ROOT_CLASS}) {
+            flex: 1 1 0% !important;
+            width: 100% !important;
+            height: 100% !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            display: flex !important;
+            flex-direction: column !important;
+            align-items: stretch !important;
+            justify-content: flex-start !important;
+            align-self: stretch !important;
+            justify-self: stretch !important;
+        }
+        /* Nodes 1.0 (Canvas / DomWidget overlay) wrapper stretching */
+        .dom-widget:has(.${STUDIO_ROOT_CLASS}) {
+            display: flex !important;
+            flex-direction: column !important;
+            align-items: stretch !important;
+            justify-content: flex-start !important;
+        }
+        .dom-widget:has(.${STUDIO_ROOT_CLASS}) *:has(.${STUDIO_ROOT_CLASS}) {
+            flex: 1 1 0% !important;
+            width: 100% !important;
+            height: 100% !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            display: flex !important;
+            flex-direction: column !important;
+            align-items: stretch !important;
+            justify-content: flex-start !important;
+            align-self: stretch !important;
+            justify-self: stretch !important;
+        }
+        /* Root fills available container in both Nodes 1.0 and 2.0 */
+        .lg-node-widget .${STUDIO_ROOT_CLASS},
+        .dom-widget .${STUDIO_ROOT_CLASS} {
+            flex: 1 1 0% !important;
+            width: 100% !important;
+            height: 100% !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            align-self: stretch !important;
+        }
+    `;
+    document.head.appendChild(style);
+}
 
 function loadSavedWindowSize() {
     try {
@@ -25,7 +125,7 @@ function loadSavedWindowSize() {
 
 function saveWindowSize(size) {
     try {
-        if (!Array.isArray(size) || size.length < 2) return;
+        if (!isSizeArrayLike(size)) return;
         const w = Number(size[0]);
         const h = Number(size[1]);
         if (Number.isFinite(w) && Number.isFinite(h) && w >= 460 && h >= 480 && w <= 2600 && h <= 2200) {
@@ -390,7 +490,10 @@ function createStudioWidget(node) {
         isRendering: false,
     };
 
+    ensureStudioLayoutStyles();
+
     const root = document.createElement("div");
+    root.className = STUDIO_ROOT_CLASS;
     root.style.cssText = `
         display: flex;
         flex-direction: column;
@@ -637,8 +740,7 @@ function createStudioWidget(node) {
     const modelListEl = document.createElement("div");
     modelListEl.style.cssText = `
         min-height: 44px;
-        max-height: 82px;
-        flex: 1 1 auto;
+        flex: 1 1 0%;
         overflow-y: auto;
         display: flex;
         flex-direction: column;
@@ -1375,6 +1477,9 @@ function createStudioWidget(node) {
     const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.domElement.style.width = "100%";
+    renderer.domElement.style.height = "100%";
+    renderer.domElement.style.display = "block";
     viewportWrap.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -1884,7 +1989,10 @@ function createStudioWidget(node) {
     const hidePayloadWidget = () => {
         const pw = getWidget("frames_payload");
         if (!pw) return;
+        pw.hidden = true;
+        pw.options = { ...(pw.options || {}), hidden: true };
         pw.computeSize = () => [0, -4];
+        pw.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 });
         pw.type = "hidden";
         if (pw.inputEl) pw.inputEl.style.display = "none";
         if (pw.element) pw.element.style.display = "none";
@@ -2226,8 +2334,8 @@ function createStudioWidget(node) {
     }
 
     function resizeViewport() {
-        const availW = Math.max(80, (viewportArea.clientWidth || 300) - 16);
-        const availH = Math.max(80, (viewportArea.clientHeight || 250) - 16);
+        const availW = Math.max(80, (viewportArea.clientWidth || 300) - 8);
+        const availH = Math.max(80, (viewportArea.clientHeight || 250) - 8);
         const aspect = Math.max(0.05, state.width / Math.max(1, state.height));
 
         let boxW = availW;
@@ -2930,11 +3038,14 @@ function createStudioWidget(node) {
         }
     };
 
+    node._c3dResizeViewport = resizeViewport;
+
     const resizeObserver = new ResizeObserver(() => {
         syncFromNodeWidgets();
         resizeViewport();
     });
     resizeObserver.observe(root);
+    resizeObserver.observe(viewportArea);
 
     const syncTimer = window.setInterval(() => {
         if (!state.isRendering) {
@@ -2999,6 +3110,7 @@ function createStudioWidget(node) {
             m.mixer?.stopAllAction?.();
             disposeObject3D(m.object);
         }
+        delete node._c3dResizeViewport;
         renderer.dispose();
         return prevOnRemoved?.apply(this, arguments);
     };
@@ -3007,12 +3119,66 @@ function createStudioWidget(node) {
         serialize: false,
         hideOnZoom: false,
     });
-    // Fixed constant height (no dependency on node.size) so LiteGraph never loops
-    // while giving Nodes 1.0 a bit more vertical room by default.
+    // Fixed constant minimum height (no dependency on node.size) so LiteGraph never loops.
     domWidget.computeSize = (width) => {
         const w = typeof width === "number" && width > 0 ? width : 640;
         return [w, 475];
     };
+    // Allow Nodes 2.0 (Vue) flex layout to grow/shrink vertically & horizontally with the node window.
+    domWidget.computeLayoutSize = function () {
+        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
+            return { minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 };
+        }
+        return {
+            minWidth: STUDIO_MIN_WIDTH,
+            minHeight: STUDIO_MIN_HEIGHT,
+            maxWidth: undefined,
+            maxHeight: undefined,
+        };
+    };
+    // Dynamically fit available node height in Nodes 1.0, while delegating to CSS 100% height in Nodes 2.0.
+    const syncNodes10DomHeight = (targetNode, yPos) => {
+        if (isVueNodesMode(root)) return null;
+        const nodeH = isSizeArrayLike(targetNode?.size) ? Number(targetNode.size[1]) : 0;
+        if (nodeH <= 0 || !Number.isFinite(yPos)) return null;
+        const availH = Math.max(STUDIO_MIN_HEIGHT, Math.round(nodeH - yPos - 10));
+        domWidget.computedHeight = availH;
+        const dw = root.closest?.(".dom-widget");
+        if (dw && dw.style) {
+            dw.style.display = "flex";
+            dw.style.flexDirection = "column";
+            dw.style.alignItems = "stretch";
+            dw.style.justifyContent = "flex-start";
+        }
+        return availH;
+    };
+
+    const origDomDraw = domWidget.draw;
+    if (typeof origDomDraw === "function") {
+        domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+            if (isVueNodesMode(root)) {
+                root.style.removeProperty("height");
+                return origDomDraw.call(this, ctx, targetNode, widgetWidth, y, widgetHeight);
+            }
+            const availH = syncNodes10DomHeight(targetNode, y);
+            if (availH !== null) {
+                return origDomDraw.call(this, ctx, targetNode, widgetWidth, y, availH);
+            }
+            return origDomDraw.call(this, ctx, targetNode, widgetWidth, y, widgetHeight);
+        };
+    } else {
+        // Fallback when frontend uses DomWidget overlay without a legacy draw() method:
+        // keep computedHeight synced on node resize so the overlay expands with the node.
+        const origOnDrawFg = node.onDrawForeground;
+        node.onDrawForeground = function () {
+            const r = origOnDrawFg?.apply(this, arguments);
+            if (!isVueNodesMode(root)) {
+                const yPos = Number.isFinite(domWidget.last_y) ? domWidget.last_y : 165;
+                syncNodes10DomHeight(this, yPos);
+            }
+            return r;
+        };
+    }
     return domWidget;
 }
 
@@ -3025,19 +3191,20 @@ app.registerExtension({
         nodeType.prototype.onNodeCreated = function () {
             const res = origOnNodeCreated?.apply(this, arguments);
             const nodeRef = this;
+            sanitizeNullNodeProps(nodeRef);
 
             let isApplying = false;
             let isDraggingResize = false;
             let lastAppliedKey = "";
 
             const getClampedSize = (rawSize) => {
-                if (!Array.isArray(rawSize) || rawSize.length < 2) return null;
+                if (!isSizeArrayLike(rawSize)) return null;
                 const w = Number(rawSize[0]);
                 const h = Number(rawSize[1]);
                 if (!Number.isFinite(w) || !Number.isFinite(h)) return null;
                 // Clamp to sane bounds so an accidental drag or DOM measurement can never grow infinitely
-                const cw = Math.max(480, Math.min(1800, Math.round(w)));
-                const ch = Math.max(520, Math.min(1600, Math.round(h)));
+                const cw = Math.max(480, Math.min(2600, Math.round(w)));
+                const ch = Math.max(520, Math.min(2200, Math.round(h)));
                 return [cw, ch];
             };
 
@@ -3060,12 +3227,13 @@ app.registerExtension({
                 isApplying = true;
                 lastAppliedKey = key;
                 try {
-                    if (Array.isArray(nodeRef.size)) {
+                    if (isSizeArrayLike(nodeRef.size)) {
                         nodeRef.size[0] = sw;
                         nodeRef.size[1] = sh;
                     }
                     nodeRef.setSize?.([sw, sh]);
                     nodeRef.setDirtyCanvas?.(true, true);
+                    window.requestAnimationFrame(() => nodeRef._c3dResizeViewport?.());
                 } finally {
                     window.setTimeout(() => {
                         isApplying = false;
@@ -3088,9 +3256,10 @@ app.registerExtension({
             const origOnConfigure = nodeRef.onConfigure;
             nodeRef.onConfigure = function (info) {
                 const r = origOnConfigure?.apply(this, arguments);
+                sanitizeNullNodeProps(this);
                 const saved = loadSavedWindowSize();
                 if (saved) {
-                    if (info && Array.isArray(info.size)) {
+                    if (info && isSizeArrayLike(info.size)) {
                         info.size[0] = saved[0];
                         info.size[1] = saved[1];
                     }
@@ -3099,6 +3268,12 @@ app.registerExtension({
                     window.setTimeout(() => restoreSaved(), 120);
                 }
                 return r;
+            };
+
+            const origOnSerialize = nodeRef.onSerialize;
+            nodeRef.onSerialize = function (o) {
+                sanitizeNullNodeProps(this);
+                return origOnSerialize?.apply(this, arguments);
             };
 
             // Track manual resize gesture cleanly (no interval polling that fights user drag!)
@@ -3111,13 +3286,14 @@ app.registerExtension({
             const onUp = () => {
                 if (!isDraggingResize) return;
                 isDraggingResize = false;
-                if (!isApplying && Array.isArray(nodeRef.size) && nodeRef.size.length >= 2) {
+                if (!isApplying && isSizeArrayLike(nodeRef.size)) {
                     const clamped = getClampedSize(nodeRef.size);
                     if (clamped) {
                         saveWindowSize(clamped);
                         lastAppliedKey = `${clamped[0]}x${clamped[1]}`;
                     }
                 }
+                window.requestAnimationFrame(() => nodeRef._c3dResizeViewport?.());
             };
 
             window.addEventListener("pointerdown", onDown, true);
@@ -3129,19 +3305,21 @@ app.registerExtension({
             nodeRef.onResize = function (size) {
                 const r = origOnResize?.apply(this, arguments);
                 if (isDraggingResize && !isApplying) {
-                    const candidate = Array.isArray(size) && size.length >= 2 ? size : this.size;
+                    const candidate = isSizeArrayLike(size) ? size : this.size;
                     const clamped = getClampedSize(candidate);
                     if (clamped) {
                         saveWindowSize(clamped);
                         lastAppliedKey = `${clamped[0]}x${clamped[1]}`;
                     }
                 }
+                window.requestAnimationFrame(() => this._c3dResizeViewport?.());
                 return r;
             };
 
             loadThree().then(() => {
                 createStudioWidget(nodeRef);
                 restoreSaved();
+                window.requestAnimationFrame(() => nodeRef._c3dResizeViewport?.());
             });
 
             const prevRemoved = nodeRef.onRemoved;

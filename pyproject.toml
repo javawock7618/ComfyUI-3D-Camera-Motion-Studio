@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-3d-camera-motion-studio"
-version = "0.1.0"
+version = "0.1.1"
 description = "Lightweight keyframe & 3D camera motion studio custom node for ComfyUI with multi-keyframe easing, object motion, and render mode export."
 readme = "README.md"
 license = { file = "LICENSE" }
