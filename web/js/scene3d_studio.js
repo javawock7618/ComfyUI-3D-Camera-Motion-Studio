@@ -172,21 +172,68 @@ async function loadThree() {
     const THREE = await import("https://esm.sh/three@0.169.0");
     const { OrbitControls } = await import("https://esm.sh/three@0.169.0/examples/jsm/controls/OrbitControls.js");
     const { GLTFLoader } = await import("https://esm.sh/three@0.169.0/examples/jsm/loaders/GLTFLoader.js");
+    let SkeletonUtils = null;
+    try {
+        SkeletonUtils = await import("https://esm.sh/three@0.169.0/examples/jsm/utils/SkeletonUtils.js");
+    } catch (_) {}
 
-    window.__THREE_STUDIO_MODULES__ = { THREE, OrbitControls, GLTFLoader };
+    window.__THREE_STUDIO_MODULES__ = { THREE, OrbitControls, GLTFLoader, SkeletonUtils };
     return window.__THREE_STUDIO_MODULES__;
 }
 
-function disposeObject3D(rootObj) {
+function cloneObject3D(sourceObj, SkeletonUtils) {
+    const cloned =
+        SkeletonUtils && typeof SkeletonUtils.clone === "function"
+            ? SkeletonUtils.clone(sourceObj)
+            : sourceObj.clone(true);
+    cloned.traverse((child) => {
+        if (child.isMesh && child.material) {
+            if (Array.isArray(child.material)) {
+                child.material = child.material.map((m) => (m && typeof m.clone === "function" ? m.clone() : m));
+            } else if (typeof child.material.clone === "function") {
+                child.material = child.material.clone();
+            }
+        }
+    });
+    return cloned;
+}
+
+function disposeObject3D(rootObj, remainingModels = []) {
+    const usedGeos = new Set();
+    const usedMats = new Set();
+    const usedTexs = new Set();
+
+    if (Array.isArray(remainingModels) && remainingModels.length > 0) {
+        for (const m of remainingModels) {
+            const obj = m?.object;
+            if (!obj || obj === rootObj) continue;
+            obj.traverse((child) => {
+                if (!child.isMesh) return;
+                if (child.geometry) usedGeos.add(child.geometry);
+                const mats = Array.isArray(child.material) ? child.material : [child.material];
+                for (const mat of mats) {
+                    if (!mat) continue;
+                    usedMats.add(mat);
+                    for (const key of Object.keys(mat)) {
+                        const val = mat[key];
+                        if (val && val.isTexture) usedTexs.add(val);
+                    }
+                }
+            });
+        }
+    }
+
     rootObj.traverse((child) => {
         if (child.isMesh) {
-            child.geometry?.dispose?.();
+            if (child.geometry && !usedGeos.has(child.geometry)) {
+                child.geometry.dispose?.();
+            }
             const mats = Array.isArray(child.material) ? child.material : [child.material];
             for (const mat of mats) {
-                if (!mat) continue;
+                if (!mat || usedMats.has(mat)) continue;
                 for (const key of Object.keys(mat)) {
                     const val = mat[key];
-                    if (val && val.isTexture) {
+                    if (val && val.isTexture && !usedTexs.has(val)) {
                         val.dispose?.();
                     }
                 }
@@ -201,7 +248,27 @@ function roundToStep(val, step = 0.1) {
     return Math.round(rounded * 1e6) / 1e6;
 }
 
-function createRgbGizmo(THREE, camera, rendererDom, orbitControls, onTransformChange) {
+function uint8ToBase64(bytes) {
+    const chunkSize = 0x8000;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+        const chunk = bytes.subarray(i, i + chunkSize);
+        binary += String.fromCharCode.apply(null, chunk);
+    }
+    return window.btoa(binary);
+}
+
+function base64ToUint8(b64) {
+    const binary = window.atob(b64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+}
+
+function createRgbGizmo(THREE, camera, rendererDom, orbitControls, onTransformChange, onBeforeDragStart = null) {
     const root = new THREE.Group();
     root.visible = false;
 
@@ -316,6 +383,15 @@ function createRgbGizmo(THREE, camera, rendererDom, orbitControls, onTransformCh
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
+
+        if (typeof onBeforeDragStart === "function") {
+            const replacementObj = onBeforeDragStart(e, attachedObj, mode, axis);
+            if (replacementObj) {
+                attachedObj = replacementObj;
+                root.position.copy(attachedObj.position);
+                updateScaleToCamera();
+            }
+        }
 
         activeAxis = axis;
         isDragging = true;
@@ -470,11 +546,12 @@ function createRgbGizmo(THREE, camera, rendererDom, orbitControls, onTransformCh
 }
 
 function createStudioWidget(node) {
-    const { THREE, OrbitControls, GLTFLoader } = window.__THREE_STUDIO_MODULES__;
+    const { THREE, OrbitControls, GLTFLoader, SkeletonUtils } = window.__THREE_STUDIO_MODULES__;
 
     const state = {
         models: [],
         selectedModelId: null,
+        transformTarget: "object",
         gizmoMode: "translate",
         width: 512,
         height: 512,
@@ -489,6 +566,7 @@ function createStudioWidget(node) {
         keyframes: createDefaultKeyframes(),
         isRendering: false,
     };
+    const glbAssetStore = new Map();
 
     ensureStudioLayoutStyles();
 
@@ -593,37 +671,66 @@ function createStudioWidget(node) {
     presetFileInput.style.display = "none";
 
     const modelBtnRow = document.createElement("div");
-    modelBtnRow.style.cssText = "display: flex; gap: 4px; flex-shrink: 0;";
+    modelBtnRow.style.cssText = "display: flex; gap: 3px; flex-shrink: 0;";
 
     const loadBtn = document.createElement("button");
     loadBtn.textContent = "+ Load .glb";
     loadBtn.style.cssText = `
         flex: 1;
-        padding: 4px 5px;
+        padding: 4px 4px;
         background: #2b6cb0;
         color: #fff;
         border: none;
         border-radius: 4px;
         cursor: pointer;
         font-weight: bold;
-        font-size: 11px;
+        font-size: 10.5px;
+        white-space: nowrap;
     `;
     loadBtn.onclick = () => fileInput.click();
 
+    const copyModelBtn = document.createElement("button");
+    copyModelBtn.type = "button";
+    copyModelBtn.title = "Copy selected 3D object (or Ctrl+Drag in list / gizmo)";
+    copyModelBtn.setAttribute("aria-label", "Copy selected 3D object");
+    copyModelBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8.5" rx="1.2"/><path d="M3.5 10.5H3a1.2 1.2 0 0 1-1.2-1.2V3A1.2 1.2 0 0 1 3 1.8h6.3A1.2 1.2 0 0 1 10.5 3v.5"/></svg>`;
+    copyModelBtn.style.cssText = `
+        width: 26px;
+        height: 24px;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #2c7a7b;
+        color: #fff;
+        border: none;
+        border-radius: 4px;
+        cursor: pointer;
+        flex-shrink: 0;
+    `;
+
     const deleteModelBtn = document.createElement("button");
-    deleteModelBtn.textContent = "Delete";
+    deleteModelBtn.type = "button";
+    deleteModelBtn.title = "Delete selected 3D object";
+    deleteModelBtn.setAttribute("aria-label", "Delete selected 3D object");
+    deleteModelBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.2h11"/><path d="M5.8 4.2V2.8A1 1 0 0 1 6.8 1.8h2.4a1 1 0 0 1 1 1v1.4"/><path d="M4.2 4.2l.6 9.1a1 1 0 0 0 1 .9h4.4a1 1 0 0 0 1-.9l.6-9.1"/><path d="M6.8 7v4.5M9.2 7v4.5"/></svg>`;
     deleteModelBtn.style.cssText = `
-        padding: 4px 7px;
+        width: 26px;
+        height: 24px;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
         background: #9b2c2c;
         color: #fff;
         border: none;
         border-radius: 4px;
         cursor: pointer;
-        font-weight: bold;
-        font-size: 11px;
+        flex-shrink: 0;
     `;
 
     modelBtnRow.appendChild(loadBtn);
+    modelBtnRow.appendChild(copyModelBtn);
     modelBtnRow.appendChild(deleteModelBtn);
 
     const shapeAddRow = document.createElement("div");
@@ -808,7 +915,9 @@ function createStudioWidget(node) {
         font-size: 10.5px;
     `;
 
-    function makeCompactAxisInput(axisLabel, axisColor, step, getCurrentValue, onChange) {
+    function makeCompactAxisInput(axisLabel, axisColor, initialStep, getCurrentValue, onChange) {
+        let currentStep = initialStep;
+
         const cell = document.createElement("div");
         cell.style.cssText = `
             display: flex;
@@ -823,7 +932,7 @@ function createStudioWidget(node) {
 
         const tag = document.createElement("span");
         tag.textContent = axisLabel;
-        tag.title = `Drag left/right to adjust by ${step}`;
+        tag.title = `Drag left/right to adjust by ${currentStep}`;
         tag.style.cssText = `
             color: ${axisColor};
             font-weight: bold;
@@ -837,7 +946,7 @@ function createStudioWidget(node) {
 
         const inp = document.createElement("input");
         inp.type = "number";
-        inp.step = String(step);
+        inp.step = String(currentStep);
         inp.style.cssText = `
             width: 100%;
             min-width: 0;
@@ -852,7 +961,7 @@ function createStudioWidget(node) {
 
         inp.onchange = () => {
             const parsed = parseFloat(inp.value);
-            const nextVal = Number.isFinite(parsed) ? roundToStep(parsed, step) : 0;
+            const nextVal = Number.isFinite(parsed) ? roundToStep(parsed, currentStep) : 0;
             onChange(nextVal);
         };
 
@@ -868,7 +977,7 @@ function createStudioWidget(node) {
             e.stopImmediatePropagation();
             const dx = e.clientX - startX;
             const stepsDelta = Math.round(dx / pxPerStep);
-            const nextVal = roundToStep(startValue + stepsDelta * step, step);
+            const nextVal = roundToStep(startValue + stepsDelta * currentStep, currentStep);
             onChange(nextVal);
         };
 
@@ -893,7 +1002,7 @@ function createStudioWidget(node) {
             e.stopImmediatePropagation();
             isDragging = true;
             startX = e.clientX;
-            startValue = roundToStep(getCurrentValue(), step);
+            startValue = roundToStep(getCurrentValue(), currentStep);
             tag.style.background = "rgba(49, 130, 206, 0.38)";
             document.body.style.cursor = "ew-resize";
             window.addEventListener("mousemove", onMouseMove, true);
@@ -906,6 +1015,14 @@ function createStudioWidget(node) {
         return {
             cell,
             inp,
+            setLabel(text) {
+                tag.textContent = text;
+            },
+            setStep(nextStep) {
+                currentStep = nextStep;
+                inp.step = String(currentStep);
+                tag.title = `Drag left/right to adjust by ${currentStep}`;
+            },
             setDisabled(disabled) {
                 inp.disabled = disabled;
                 tag.dataset.disabled = disabled ? "true" : "false";
@@ -915,7 +1032,45 @@ function createStudioWidget(node) {
         };
     }
 
-    // Compact 3-column Pos row
+    // Object / Camera transform target switcher
+    const transformTargetRow = document.createElement("div");
+    transformTargetRow.style.cssText = "display: flex; gap: 3px; align-items: center; margin-bottom: 1px;";
+
+    const targetObjBtn = document.createElement("button");
+    targetObjBtn.type = "button";
+    targetObjBtn.textContent = "Object";
+    targetObjBtn.title = "Edit selected 3D object Position / Rotation / Scale";
+    targetObjBtn.style.cssText = `
+        flex: 1;
+        padding: 3px 5px;
+        background: #3182ce;
+        color: #fff;
+        border: none;
+        border-radius: 3px;
+        cursor: pointer;
+        font-size: 10px;
+        font-weight: bold;
+    `;
+
+    const targetCamBtn = document.createElement("button");
+    targetCamBtn.type = "button";
+    targetCamBtn.textContent = "Camera";
+    targetCamBtn.title = "Edit Camera Position / Target Position / FOV";
+    targetCamBtn.style.cssText = `
+        flex: 1;
+        padding: 3px 5px;
+        background: #2d3748;
+        color: #cbd5e0;
+        border: none;
+        border-radius: 3px;
+        cursor: pointer;
+        font-size: 10px;
+        font-weight: bold;
+    `;
+
+    transformTargetRow.append(targetObjBtn, targetCamBtn);
+
+    // Compact 3-column Pos row (Object Position / Camera Position)
     const posHeader = document.createElement("div");
     posHeader.textContent = "Position";
     posHeader.style.cssText = "color: #9aa2b4; font-size: 10px;";
@@ -926,26 +1081,35 @@ function createStudioWidget(node) {
         "X",
         "#fc8181",
         0.1,
-        () => state.models.find((m) => m.id === state.selectedModelId)?.pos[0] ?? 0,
-        (v) => updateSelectedModel("x", v)
+        () =>
+            state.transformTarget === "camera"
+                ? camera.position.x
+                : state.models.find((m) => m.id === state.selectedModelId)?.pos[0] ?? 0,
+        (v) => (state.transformTarget === "camera" ? updateCameraTransform("x", v) : updateSelectedModel("x", v))
     );
     const posYInput = makeCompactAxisInput(
         "Y",
         "#68d391",
         0.1,
-        () => state.models.find((m) => m.id === state.selectedModelId)?.pos[1] ?? 0,
-        (v) => updateSelectedModel("y", v)
+        () =>
+            state.transformTarget === "camera"
+                ? camera.position.y
+                : state.models.find((m) => m.id === state.selectedModelId)?.pos[1] ?? 0,
+        (v) => (state.transformTarget === "camera" ? updateCameraTransform("y", v) : updateSelectedModel("y", v))
     );
     const posZInput = makeCompactAxisInput(
         "Z",
         "#63b3ed",
         0.1,
-        () => state.models.find((m) => m.id === state.selectedModelId)?.pos[2] ?? 0,
-        (v) => updateSelectedModel("z", v)
+        () =>
+            state.transformTarget === "camera"
+                ? camera.position.z
+                : state.models.find((m) => m.id === state.selectedModelId)?.pos[2] ?? 0,
+        (v) => (state.transformTarget === "camera" ? updateCameraTransform("z", v) : updateSelectedModel("z", v))
     );
     posGrid.append(posXInput.cell, posYInput.cell, posZInput.cell);
 
-    // Compact 3-column Rot row
+    // Compact 3-column Rot / Target row (Object Rotation / Camera Target)
     const rotHeader = document.createElement("div");
     rotHeader.textContent = "Rotation (°)";
     rotHeader.style.cssText = "color: #9aa2b4; font-size: 10px; margin-top: 1px;";
@@ -956,26 +1120,35 @@ function createStudioWidget(node) {
         "X",
         "#fc8181",
         1.0,
-        () => state.models.find((m) => m.id === state.selectedModelId)?.rotDeg[0] ?? 0,
-        (v) => updateSelectedModel("rx", v)
+        () =>
+            state.transformTarget === "camera"
+                ? controls.target.x
+                : state.models.find((m) => m.id === state.selectedModelId)?.rotDeg[0] ?? 0,
+        (v) => (state.transformTarget === "camera" ? updateCameraTransform("tx", v) : updateSelectedModel("rx", v))
     );
     const rotYInput = makeCompactAxisInput(
         "Y",
         "#68d391",
         1.0,
-        () => state.models.find((m) => m.id === state.selectedModelId)?.rotDeg[1] ?? 0,
-        (v) => updateSelectedModel("ry", v)
+        () =>
+            state.transformTarget === "camera"
+                ? controls.target.y
+                : state.models.find((m) => m.id === state.selectedModelId)?.rotDeg[1] ?? 0,
+        (v) => (state.transformTarget === "camera" ? updateCameraTransform("ty", v) : updateSelectedModel("ry", v))
     );
     const rotZInput = makeCompactAxisInput(
         "Z",
         "#63b3ed",
         1.0,
-        () => state.models.find((m) => m.id === state.selectedModelId)?.rotDeg[2] ?? 0,
-        (v) => updateSelectedModel("rz", v)
+        () =>
+            state.transformTarget === "camera"
+                ? controls.target.z
+                : state.models.find((m) => m.id === state.selectedModelId)?.rotDeg[2] ?? 0,
+        (v) => (state.transformTarget === "camera" ? updateCameraTransform("tz", v) : updateSelectedModel("rz", v))
     );
     rotGrid.append(rotXInput.cell, rotYInput.cell, rotZInput.cell);
 
-    // Scale + Reset on a single compact row
+    // Scale / FOV + Reset on a single compact row
     const scaleResetRow = document.createElement("div");
     scaleResetRow.style.cssText = "display: flex; gap: 4px; align-items: center; margin-top: 2px;";
 
@@ -983,8 +1156,11 @@ function createStudioWidget(node) {
         "Scale",
         "#cbd5e0",
         0.1,
-        () => state.models.find((m) => m.id === state.selectedModelId)?.scale ?? 1,
-        (v) => updateSelectedModel("scale", v)
+        () =>
+            state.transformTarget === "camera"
+                ? camera.fov
+                : state.models.find((m) => m.id === state.selectedModelId)?.scale ?? 1,
+        (v) => (state.transformTarget === "camera" ? updateCameraTransform("fov", v) : updateSelectedModel("scale", v))
     );
 
     const resetTransformBtn = document.createElement("button");
@@ -1054,7 +1230,7 @@ function createStudioWidget(node) {
     presetBox.appendChild(presetTitle);
     presetBox.appendChild(presetBtnRow);
 
-    transformBox.append(posHeader, posGrid, rotHeader, rotGrid, scaleResetRow);
+    transformBox.append(transformTargetRow, posHeader, posGrid, rotHeader, rotGrid, scaleResetRow);
 
     rightPanel.appendChild(rightTitle);
     rightPanel.appendChild(modelBtnRow);
@@ -1488,6 +1664,11 @@ function createStudioWidget(node) {
     controls.enableZoom = true;
     controls.zoomSpeed = 1.0;
     controls.update();
+    controls.addEventListener("change", () => {
+        if (state.transformTarget === "camera" && !state.isRendering) {
+            syncTransformInputs();
+        }
+    });
 
     const pathGuideGroup = new THREE.Group();
     scene.add(pathGuideGroup);
@@ -1505,11 +1686,28 @@ function createStudioWidget(node) {
     const redoStack = [];
     let isApplyingHistory = false;
 
+    function makeUniqueModelName(baseName) {
+        const raw = String(baseName || "Object").trim() || "Object";
+        const existing = new Set(state.models.map((m) => m.name));
+        if (!existing.has(raw)) return raw;
+        const dotIdx = raw.lastIndexOf(".");
+        const hasExt = dotIdx > 0 && dotIdx < raw.length - 1;
+        const rawStem = hasExt ? raw.slice(0, dotIdx) : raw;
+        const ext = hasExt ? raw.slice(dotIdx) : "";
+        const stem = rawStem.replace(/ \(\d+\)$/, "");
+        let n = 2;
+        while (existing.has(`${stem} (${n})${ext}`)) {
+            n += 1;
+        }
+        return `${stem} (${n})${ext}`;
+    }
+
     function captureHistorySnapshot() {
         const objects = {};
         for (const m of state.models) {
-            if (!m?.name) continue;
-            objects[m.name] = {
+            const key = m?.id || m?.name;
+            if (!key) continue;
+            objects[key] = {
                 pos: Array.isArray(m.pos) ? [...m.pos] : [0, 0, 0],
                 rotDeg: Array.isArray(m.rotDeg) ? [...m.rotDeg] : [0, 0, 0],
                 scale: typeof m.scale === "number" ? m.scale : 1.0,
@@ -1564,7 +1762,7 @@ function createStudioWidget(node) {
 
             if (snap.objects) {
                 for (const m of state.models) {
-                    const st = snap.objects[m.name];
+                    const st = (m.id && snap.objects[m.id]) || (m.name && snap.objects[m.name]);
                     if (!st) continue;
                     m.pos = [...st.pos];
                     m.rotDeg = [...st.rotDeg];
@@ -1634,8 +1832,9 @@ function createStudioWidget(node) {
     function snapshotObjectsState() {
         const snap = {};
         for (const m of state.models) {
-            if (!m?.name) continue;
-            snap[m.name] = {
+            const key = m?.id || m?.name;
+            if (!key) continue;
+            snap[key] = {
                 pos: Array.isArray(m.pos) ? [...m.pos] : [0, 0, 0],
                 rotDeg: Array.isArray(m.rotDeg) ? [...m.rotDeg] : [0, 0, 0],
                 scale: typeof m.scale === "number" ? m.scale : 1.0,
@@ -1701,7 +1900,7 @@ function createStudioWidget(node) {
 
         let selectedChanged = false;
         for (const m of state.models) {
-            const st = evalObjs[m.name];
+            const st = (m.id && evalObjs[m.id]) || (m.name && evalObjs[m.name]);
             if (!st) continue;
             m.pos = [...st.pos];
             m.rotDeg = [...st.rotDeg];
@@ -1815,22 +2014,39 @@ function createStudioWidget(node) {
     }
 
     let gizmoGestureRecorded = false;
-    const rgbGizmo = createRgbGizmo(THREE, camera, renderer.domElement, controls, (obj) => {
-        const entry = state.models.find((m) => m.object === obj);
-        if (!entry) return;
-        if (!gizmoGestureRecorded) {
-            pushHistoryState();
-            gizmoGestureRecorded = true;
+    const rgbGizmo = createRgbGizmo(
+        THREE,
+        camera,
+        renderer.domElement,
+        controls,
+        (obj) => {
+            const entry = state.models.find((m) => m.object === obj);
+            if (!entry) return;
+            if (!gizmoGestureRecorded) {
+                pushHistoryState();
+                gizmoGestureRecorded = true;
+            }
+            entry.pos = [obj.position.x, obj.position.y, obj.position.z];
+            entry.rotDeg = [
+                THREE.MathUtils.radToDeg(obj.rotation.x),
+                THREE.MathUtils.radToDeg(obj.rotation.y),
+                THREE.MathUtils.radToDeg(obj.rotation.z),
+            ];
+            entry.scale = obj.scale.x;
+            syncTransformInputs(entry);
+        },
+        (e, currentObj) => {
+            if (!(e.ctrlKey || e.metaKey) || state.isRendering) return null;
+            const srcEntry = state.models.find((m) => m.object === currentObj);
+            if (!srcEntry) return null;
+            const duplicated = duplicateModel(srcEntry.id, { offsetX: 0 });
+            if (duplicated) {
+                gizmoGestureRecorded = true;
+                return duplicated.object;
+            }
+            return null;
         }
-        entry.pos = [obj.position.x, obj.position.y, obj.position.z];
-        entry.rotDeg = [
-            THREE.MathUtils.radToDeg(obj.rotation.x),
-            THREE.MathUtils.radToDeg(obj.rotation.y),
-            THREE.MathUtils.radToDeg(obj.rotation.z),
-        ];
-        entry.scale = obj.scale.x;
-        syncTransformInputs(entry);
-    });
+    );
     scene.add(rgbGizmo.object);
 
     function updateGizmoModeUI() {
@@ -2118,6 +2334,9 @@ function createStudioWidget(node) {
             controls.update();
         }
 
+        if (state.transformTarget === "camera") {
+            syncTransformInputs();
+        }
         updateHud(activeMode);
     }
 
@@ -2401,19 +2620,76 @@ function createStudioWidget(node) {
         setPlaying(!state.isPlaying);
     };
 
-    function syncTransformInputs(selected) {
+    function updateTransformTargetUI() {
+        const isCam = state.transformTarget === "camera";
+        targetObjBtn.style.background = !isCam ? "#3182ce" : "#2d3748";
+        targetObjBtn.style.color = !isCam ? "#fff" : "#cbd5e0";
+        targetCamBtn.style.background = isCam ? "#3182ce" : "#2d3748";
+        targetCamBtn.style.color = isCam ? "#fff" : "#cbd5e0";
+
+        if (isCam) {
+            posHeader.textContent = "Camera Pos";
+            rotHeader.textContent = "Target Pos";
+            rotXInput.setStep(0.1);
+            rotYInput.setStep(0.1);
+            rotZInput.setStep(0.1);
+            scaleInput.setLabel("FOV");
+            scaleInput.setStep(1.0);
+            resetTransformBtn.title = "Reset Camera Position, Target, and FOV";
+        } else {
+            posHeader.textContent = "Position";
+            rotHeader.textContent = "Rotation (°)";
+            rotXInput.setStep(1.0);
+            rotYInput.setStep(1.0);
+            rotZInput.setStep(1.0);
+            scaleInput.setLabel("Scale");
+            scaleInput.setStep(0.1);
+            resetTransformBtn.title = "Reset Position, Rotation, and Scale";
+        }
+        syncTransformInputs();
+    }
+
+    targetObjBtn.onclick = () => {
+        state.transformTarget = "object";
+        updateTransformTargetUI();
+    };
+
+    targetCamBtn.onclick = () => {
+        state.transformTarget = "camera";
+        updateTransformTargetUI();
+    };
+
+    function syncTransformInputs(selectedArg = undefined) {
+        const selected =
+            selectedArg !== undefined
+                ? selectedArg
+                : state.models.find((m) => m.id === state.selectedModelId) || null;
         const hasSelection = Boolean(selected);
+        const isCam = state.transformTarget === "camera";
+
+        copyModelBtn.disabled = !hasSelection;
+        copyModelBtn.style.opacity = hasSelection ? "1" : "0.45";
         deleteModelBtn.disabled = !hasSelection;
         deleteModelBtn.style.opacity = hasSelection ? "1" : "0.45";
-        resetTransformBtn.disabled = !hasSelection;
-        resetTransformBtn.style.opacity = hasSelection ? "1" : "0.45";
+
+        const inputsEnabled = isCam || hasSelection;
+        resetTransformBtn.disabled = !inputsEnabled;
+        resetTransformBtn.style.opacity = inputsEnabled ? "1" : "0.45";
 
         const allInputs = [posXInput, posYInput, posZInput, rotXInput, rotYInput, rotZInput, scaleInput];
         for (const item of allInputs) {
-            item.setDisabled(!hasSelection);
+            item.setDisabled(!inputsEnabled);
         }
 
-        if (selected) {
+        if (isCam) {
+            if (document.activeElement !== posXInput.inp) posXInput.inp.value = roundToStep(camera.position.x, 0.1).toFixed(1);
+            if (document.activeElement !== posYInput.inp) posYInput.inp.value = roundToStep(camera.position.y, 0.1).toFixed(1);
+            if (document.activeElement !== posZInput.inp) posZInput.inp.value = roundToStep(camera.position.z, 0.1).toFixed(1);
+            if (document.activeElement !== rotXInput.inp) rotXInput.inp.value = roundToStep(controls.target.x, 0.1).toFixed(1);
+            if (document.activeElement !== rotYInput.inp) rotYInput.inp.value = roundToStep(controls.target.y, 0.1).toFixed(1);
+            if (document.activeElement !== rotZInput.inp) rotZInput.inp.value = roundToStep(controls.target.z, 0.1).toFixed(1);
+            if (document.activeElement !== scaleInput.inp) scaleInput.inp.value = roundToStep(camera.fov, 1).toFixed(0);
+        } else if (selected) {
             if (document.activeElement !== posXInput.inp) posXInput.inp.value = roundToStep(selected.pos[0], 0.1).toFixed(1);
             if (document.activeElement !== posYInput.inp) posYInput.inp.value = roundToStep(selected.pos[1], 0.1).toFixed(1);
             if (document.activeElement !== posZInput.inp) posZInput.inp.value = roundToStep(selected.pos[2], 0.1).toFixed(1);
@@ -2428,37 +2704,183 @@ function createStudioWidget(node) {
         }
     }
 
+    function duplicateModel(sourceId, options = {}) {
+        if (!sourceId || state.isRendering) return null;
+        const srcIdx = state.models.findIndex((m) => m.id === sourceId);
+        if (srcIdx === -1) return null;
+        const selected = state.models[srcIdx];
+        if (!selected || !selected.object) return null;
+
+        const offsetX = typeof options.offsetX === "number" ? options.offsetX : 0.5;
+        const clonedObj = cloneObject3D(selected.object, SkeletonUtils);
+        scene.add(clonedObj);
+
+        const clips = Array.isArray(selected.clips) ? [...selected.clips] : [];
+        let mixer = null;
+        let actions = [];
+        const selectedClipIndex = selected.selectedClipIndex ?? 0;
+        if (clips.length > 0) {
+            mixer = new THREE.AnimationMixer(clonedObj);
+            actions = clips.map((clip) => {
+                const act = mixer.clipAction(clip);
+                act.setLoop(THREE.LoopRepeat, Infinity);
+                return act;
+            });
+            const activeAct = actions[Math.max(0, Math.min(actions.length - 1, selectedClipIndex))];
+            activeAct?.play?.();
+        }
+
+        const prefix = selected.shapeType ? `shape_${selected.shapeType}` : "glb";
+        const id = `${prefix}_copy_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const entry = {
+            id,
+            name: makeUniqueModelName(selected.name),
+            shapeType: selected.shapeType || undefined,
+            glbAssetKey: selected.glbAssetKey || undefined,
+            object: clonedObj,
+            pos: [
+                roundToStep((selected.pos?.[0] ?? 0) + offsetX, 0.1),
+                selected.pos?.[1] ?? 0,
+                selected.pos?.[2] ?? 0,
+            ],
+            rotDeg: Array.isArray(selected.rotDeg) ? [...selected.rotDeg] : [0, 0, 0],
+            scale: typeof selected.scale === "number" ? selected.scale : 1.0,
+            mixer,
+            clips,
+            actions,
+            selectedClipIndex,
+            animEnabled: selected.animEnabled !== false,
+        };
+
+        applyModelTransform(entry);
+        if (typeof options.insertIndex === "number" && Number.isFinite(options.insertIndex)) {
+            const clampedIdx = Math.max(0, Math.min(state.models.length, Math.round(options.insertIndex)));
+            state.models.splice(clampedIdx, 0, entry);
+        } else {
+            state.models.push(entry);
+        }
+        state.selectedModelId = id;
+        refreshModelUI();
+        applyGlbAnimationsForFrame(state.currentFrame);
+        return entry;
+    }
+
     function refreshModelUI() {
         modelListEl.innerHTML = "";
         const selected = state.models.find((m) => m.id === state.selectedModelId) || null;
 
-        for (const m of state.models) {
+        state.models.forEach((m, itemIdx) => {
             const item = document.createElement("div");
             const isSel = m.id === state.selectedModelId;
             item.textContent = m.name;
+            item.dataset.modelIndex = String(itemIdx);
+            item.title = `${m.name} — Click to select / Ctrl+Drag to duplicate`;
             item.style.cssText = `
                 padding: 4px 6px;
                 border-radius: 3px;
                 cursor: pointer;
                 background: ${isSel ? "#2b6cb0" : "#1e222b"};
                 color: ${isSel ? "#fff" : "#cbd5e0"};
+                border-top: 2px solid transparent;
+                border-bottom: 2px solid transparent;
                 white-space: nowrap;
                 overflow: hidden;
                 text-overflow: ellipsis;
                 font-size: 11px;
                 flex-shrink: 0;
             `;
+
+            let suppressClick = false;
+
+            item.onmousedown = (e) => {
+                if (e.button !== 0 || state.isRendering || !(e.ctrlKey || e.metaKey)) return;
+                e.preventDefault();
+                e.stopPropagation();
+
+                const startY = e.clientY;
+                let hasDragged = false;
+                let targetInsertIdx = itemIdx + 1;
+                const rowEls = () => Array.from(modelListEl.children);
+
+                const clearIndicators = () => {
+                    for (const el of rowEls()) {
+                        el.style.borderTopColor = "transparent";
+                        el.style.borderBottomColor = "transparent";
+                    }
+                };
+
+                const updateDropTarget = (clientY) => {
+                    clearIndicators();
+                    const rows = rowEls();
+                    if (rows.length === 0) {
+                        targetInsertIdx = itemIdx + 1;
+                        return;
+                    }
+                    let placed = false;
+                    for (let i = 0; i < rows.length; i++) {
+                        const rect = rows[i].getBoundingClientRect();
+                        const midY = rect.top + rect.height * 0.5;
+                        if (clientY < midY) {
+                            rows[i].style.borderTopColor = "#4fd1c5";
+                            targetInsertIdx = i;
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if (!placed) {
+                        rows[rows.length - 1].style.borderBottomColor = "#4fd1c5";
+                        targetInsertIdx = rows.length;
+                    }
+                };
+
+                const onMouseMove = (ev) => {
+                    if (!hasDragged && Math.abs(ev.clientY - startY) >= 5) {
+                        hasDragged = true;
+                        document.body.style.cursor = "copy";
+                    }
+                    if (!hasDragged) return;
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    updateDropTarget(ev.clientY);
+                };
+
+                const onMouseUp = (ev) => {
+                    window.removeEventListener("mousemove", onMouseMove, true);
+                    window.removeEventListener("mouseup", onMouseUp, true);
+                    clearIndicators();
+                    document.body.style.cursor = "";
+                    if (hasDragged) {
+                        suppressClick = true;
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        duplicateModel(m.id, { offsetX: 0.5, insertIndex: targetInsertIdx });
+                    }
+                };
+
+                window.addEventListener("mousemove", onMouseMove, true);
+                window.addEventListener("mouseup", onMouseUp, true);
+            };
+
             item.onclick = () => {
+                if (suppressClick) {
+                    suppressClick = false;
+                    return;
+                }
                 state.selectedModelId = m.id;
                 refreshModelUI();
             };
             modelListEl.appendChild(item);
-        }
+        });
 
         refreshGlbAnimUI(selected);
         syncTransformInputs(selected);
         attachGizmoToSelected();
     }
+
+    copyModelBtn.onclick = () => {
+        if (!state.selectedModelId || state.isRendering) return;
+        duplicateModel(state.selectedModelId, { offsetX: 0.5 });
+    };
 
     deleteModelBtn.onclick = () => {
         if (!state.selectedModelId) return;
@@ -2469,7 +2891,7 @@ function createStudioWidget(node) {
         rgbGizmo.detach();
         removed.mixer?.stopAllAction?.();
         scene.remove(removed.object);
-        disposeObject3D(removed.object);
+        disposeObject3D(removed.object, state.models);
 
         state.selectedModelId = state.models[idx]?.id ?? state.models[idx - 1]?.id ?? null;
         refreshModelUI();
@@ -2503,7 +2925,49 @@ function createStudioWidget(node) {
         attachGizmoToSelected();
     }
 
+    function updateCameraTransform(axis, val) {
+        if (state.isRendering) return;
+        setPlaying(false);
+        if (axis === "x") camera.position.x = roundToStep(val, 0.1);
+        if (axis === "y") camera.position.y = roundToStep(val, 0.1);
+        if (axis === "z") camera.position.z = roundToStep(val, 0.1);
+        if (axis === "tx") controls.target.x = roundToStep(val, 0.1);
+        if (axis === "ty") controls.target.y = roundToStep(val, 0.1);
+        if (axis === "tz") controls.target.z = roundToStep(val, 0.1);
+        if (axis === "fov") {
+            const nextFov = THREE.MathUtils.clamp(roundToStep(val, 1), 15, 120);
+            camera.fov = nextFov;
+            camera.updateProjectionMatrix();
+            if (document.activeElement !== fovSelect) {
+                const nearest = [30, 38, 45, 55, 65, 75].reduce((a, b) =>
+                    Math.abs(b - Math.round(nextFov)) < Math.abs(a - Math.round(nextFov)) ? b : a
+                );
+                fovSelect.value = String(nearest);
+            }
+            const exactKf = state.keyframes.find((k) => k.frame === state.currentFrame);
+            if (exactKf) {
+                exactKf.fov = nextFov;
+            }
+        }
+        controls.update();
+        syncTransformInputs();
+        updateHud();
+    }
+
     resetTransformBtn.onclick = () => {
+        if (state.transformTarget === "camera") {
+            setPlaying(false);
+            const initKf = INITIAL_KEYFRAMES[0];
+            camera.position.set(...initKf.camPos);
+            controls.target.set(...initKf.target);
+            camera.fov = 45;
+            camera.updateProjectionMatrix();
+            fovSelect.value = "45";
+            controls.update();
+            syncTransformInputs();
+            updateHud();
+            return;
+        }
         const selected = state.models.find((m) => m.id === state.selectedModelId);
         if (!selected) return;
         pushHistoryState();
@@ -2554,7 +3018,7 @@ function createStudioWidget(node) {
         const normalized = SHAPE_OPTIONS.some((o) => o.value === shapeType) ? shapeType : "box";
         shapeCounters[normalized] = (shapeCounters[normalized] || 0) + 1;
         const labelBase = normalized.charAt(0).toUpperCase() + normalized.slice(1);
-        const name = customName || `${labelBase}_${shapeCounters[normalized]}`;
+        const name = makeUniqueModelName(customName || `${labelBase}_${shapeCounters[normalized]}`);
 
         const { mesh, defaultPos, defaultRot } = buildShapeMesh(normalized);
         const pos = Array.isArray(customPos) && customPos.length === 3 ? customPos.map(Number) : [...defaultPos];
@@ -2580,59 +3044,108 @@ function createStudioWidget(node) {
     }
 
     const loader = new GLTFLoader();
+
+    function parseGlbBytes(bytes) {
+        return new Promise((resolve, reject) => {
+            const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            loader.parse(ab, "", resolve, reject);
+        });
+    }
+
+    function createGlbModelEntry(obj, clips, options = {}) {
+        scene.add(obj);
+        const safeClips = Array.isArray(clips) ? [...clips] : [];
+        let mixer = null;
+        let actions = [];
+        const selectedClipIndex = Math.max(
+            0,
+            Math.min(Math.max(0, safeClips.length - 1), parseInt(options.selectedClipIndex ?? 0, 10) || 0)
+        );
+        if (safeClips.length > 0) {
+            mixer = new THREE.AnimationMixer(obj);
+            actions = safeClips.map((clip) => {
+                const act = mixer.clipAction(clip);
+                act.setLoop(THREE.LoopRepeat, Infinity);
+                return act;
+            });
+            actions[selectedClipIndex]?.play?.();
+        }
+        const id = options.id || `glb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const entry = {
+            id,
+            name: options.exactName ? String(options.name || "Model.glb") : makeUniqueModelName(options.name || "Model.glb"),
+            glbAssetKey: options.glbAssetKey || undefined,
+            object: obj,
+            pos: Array.isArray(options.pos) && options.pos.length === 3 ? options.pos.map((v) => roundToStep(Number(v) || 0, 0.1)) : [0, 0, 0],
+            rotDeg: Array.isArray(options.rotDeg) && options.rotDeg.length === 3 ? options.rotDeg.map((v) => roundToStep(Number(v) || 0, 0.1)) : [0, 0, 0],
+            scale: typeof options.scale === "number" && Number.isFinite(options.scale) ? Math.max(0.1, roundToStep(options.scale, 0.1)) : 1,
+            mixer,
+            clips: safeClips,
+            actions,
+            selectedClipIndex,
+            animEnabled: options.animEnabled !== false,
+        };
+        applyModelTransform(entry);
+        return entry;
+    }
+
+    function createSampleCubeEntry(options = {}) {
+        const mesh = new THREE.Mesh(
+            new THREE.BoxGeometry(1, 1, 1),
+            new THREE.MeshStandardMaterial({ color: 0x4fd1c5, roughness: 0.4 })
+        );
+        scene.add(mesh);
+        const entry = {
+            id: options.id || "sample_box",
+            name: options.name || "SampleCube.glb",
+            object: mesh,
+            pos: Array.isArray(options.pos) && options.pos.length === 3 ? options.pos.map((v) => roundToStep(Number(v) || 0, 0.1)) : [0, 0.5, 0],
+            rotDeg: Array.isArray(options.rotDeg) && options.rotDeg.length === 3 ? options.rotDeg.map((v) => roundToStep(Number(v) || 0, 0.1)) : [0, 0, 0],
+            scale: typeof options.scale === "number" && Number.isFinite(options.scale) ? Math.max(0.1, roundToStep(options.scale, 0.1)) : 1,
+        };
+        applyModelTransform(entry);
+        return entry;
+    }
+
     fileInput.onchange = async (e) => {
         const files = Array.from(e.target.files || []);
         for (const file of files) {
-            const url = URL.createObjectURL(file);
-            loader.load(
-                url,
-                (gltf) => {
-                    const obj = gltf.scene;
-                    scene.add(obj);
-                    const clips = Array.isArray(gltf.animations) ? gltf.animations : [];
-                    let mixer = null;
-                    let actions = [];
-                    if (clips.length > 0) {
-                        mixer = new THREE.AnimationMixer(obj);
-                        actions = clips.map((clip) => {
-                            const act = mixer.clipAction(clip);
-                            act.setLoop(THREE.LoopRepeat, Infinity);
-                            return act;
-                        });
-                        actions[0]?.play?.();
-                    }
-                    const id = `glb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-                    state.models.push({
-                        id,
-                        name: file.name,
-                        object: obj,
-                        pos: [0, 0, 0],
-                        rotDeg: [0, 0, 0],
-                        scale: 1,
-                        mixer,
-                        clips,
-                        actions,
-                        selectedClipIndex: 0,
-                        animEnabled: true,
-                    });
-                    state.selectedModelId = id;
-                    refreshModelUI();
-                    applyGlbAnimationsForFrame(state.currentFrame);
-                    URL.revokeObjectURL(url);
-                },
-                undefined,
-                (err) => {
-                    console.error("[3D Camera Motion Studio] GLB load failed:", err);
-                    URL.revokeObjectURL(url);
-                }
-            );
+            try {
+                const arrayBuffer = await file.arrayBuffer();
+                const bytes = new Uint8Array(arrayBuffer);
+                const glbAssetKey = `asset_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                glbAssetStore.set(glbAssetKey, bytes);
+
+                const gltf = await parseGlbBytes(bytes);
+                const entry = createGlbModelEntry(gltf.scene, gltf.animations, {
+                    name: file.name,
+                    glbAssetKey,
+                });
+                state.models.push(entry);
+                state.selectedModelId = entry.id;
+                refreshModelUI();
+                applyGlbAnimationsForFrame(state.currentFrame);
+            } catch (err) {
+                console.error("[3D Camera Motion Studio] GLB load failed:", err);
+            }
         }
         fileInput.value = "";
     };
 
     savePresetBtn.onclick = () => {
+        const glbAssets = {};
+        for (const m of state.models) {
+            if (m.glbAssetKey && !glbAssets[m.glbAssetKey] && glbAssetStore.has(m.glbAssetKey)) {
+                try {
+                    glbAssets[m.glbAssetKey] = uint8ToBase64(glbAssetStore.get(m.glbAssetKey));
+                } catch (encErr) {
+                    console.warn("[3D Camera Motion Studio] Failed to encode GLB asset:", m.name, encErr);
+                }
+            }
+        }
+
         const presetData = {
-            version: 1,
+            version: 2,
             width: state.width,
             height: state.height,
             totalFrames: state.totalFrames,
@@ -2649,9 +3162,15 @@ function createStudioWidget(node) {
                 fov: typeof kf.fov === "number" ? kf.fov : 45,
                 objects: kf.objects ? JSON.parse(JSON.stringify(kf.objects)) : null,
             })),
+            glbAssets,
             models: state.models.map((m) => ({
+                id: m.id,
                 name: m.name,
                 shapeType: m.shapeType || null,
+                isSampleBox: m.id === "sample_box" ? true : undefined,
+                glbAssetKey: m.glbAssetKey || null,
+                selectedClipIndex: typeof m.selectedClipIndex === "number" ? m.selectedClipIndex : 0,
+                animEnabled: m.animEnabled !== false,
                 pos: [...m.pos],
                 rotDeg: [...m.rotDeg],
                 scale: m.scale,
@@ -2711,19 +3230,112 @@ function createStudioWidget(node) {
                 }));
             }
 
-            if (Array.isArray(data.models)) {
-                for (const savedM of data.models) {
-                    let match = state.models.find((m) => m.name === savedM.name);
-                    if (!match && savedM.shapeType && SHAPE_OPTIONS.some((o) => o.value === savedM.shapeType)) {
-                        match = addBasicShape(
-                            savedM.shapeType,
-                            savedM.name,
-                            savedM.pos,
-                            savedM.rotDeg,
-                            savedM.scale
-                        );
+            if (data.glbAssets && typeof data.glbAssets === "object") {
+                for (const [assetKey, b64] of Object.entries(data.glbAssets)) {
+                    if (typeof b64 === "string" && b64.length > 0) {
+                        try {
+                            glbAssetStore.set(assetKey, base64ToUint8(b64));
+                        } catch (decErr) {
+                            console.warn("[3D Camera Motion Studio] Failed to decode GLB asset:", assetKey, decErr);
+                        }
                     }
+                }
+            }
+
+            if (Array.isArray(data.models)) {
+                const existingModels = [...state.models];
+                const reusedIds = new Set();
+                const orderedModels = [];
+                const keyRemap = new Map();
+                const parsedAssetCache = new Map();
+
+                for (const savedM of data.models) {
+                    let match = null;
+
+                    // 1. Try reusing an existing model in the scene if it matches id/name (and asset/shape compatibility)
+                    const candidate =
+                        (savedM.id && existingModels.find((m) => !reusedIds.has(m.id) && m.id === savedM.id)) ||
+                        existingModels.find((m) => !reusedIds.has(m.id) && m.name === savedM.name);
+                    if (
+                        candidate &&
+                        (!savedM.shapeType || candidate.shapeType === savedM.shapeType) &&
+                        (!savedM.glbAssetKey || candidate.glbAssetKey === savedM.glbAssetKey)
+                    ) {
+                        match = candidate;
+                        reusedIds.add(match.id);
+                    }
+
+                    // 2. Recreate embedded .glb model from glbAssets if not already present
+                    if (!match && savedM.glbAssetKey && glbAssetStore.has(savedM.glbAssetKey)) {
+                        try {
+                            let cached = parsedAssetCache.get(savedM.glbAssetKey);
+                            let obj = null;
+                            let clips = [];
+                            if (!cached) {
+                                const gltf = await parseGlbBytes(glbAssetStore.get(savedM.glbAssetKey));
+                                cached = { scene: gltf.scene, animations: gltf.animations || [], usedPrimary: false };
+                                parsedAssetCache.set(savedM.glbAssetKey, cached);
+                            }
+                            if (!cached.usedPrimary) {
+                                obj = cached.scene;
+                                cached.usedPrimary = true;
+                            } else {
+                                obj = cloneObject3D(cached.scene, SkeletonUtils);
+                            }
+                            clips = cached.animations;
+                            match = createGlbModelEntry(obj, clips, {
+                                id: savedM.id,
+                                name: savedM.name,
+                                exactName: true,
+                                glbAssetKey: savedM.glbAssetKey,
+                                pos: savedM.pos,
+                                rotDeg: savedM.rotDeg,
+                                scale: savedM.scale,
+                                selectedClipIndex: savedM.selectedClipIndex,
+                                animEnabled: savedM.animEnabled,
+                            });
+                        } catch (glbErr) {
+                            console.error("[3D Camera Motion Studio] Failed to restore embedded GLB:", savedM.name, glbErr);
+                        }
+                    }
+
+                    // 3. Recreate basic primitive shape
+                    if (!match && savedM.shapeType && SHAPE_OPTIONS.some((o) => o.value === savedM.shapeType)) {
+                        const { mesh, defaultPos, defaultRot } = buildShapeMesh(savedM.shapeType);
+                        const pos = Array.isArray(savedM.pos) && savedM.pos.length === 3 ? savedM.pos.map((v) => roundToStep(Number(v) || 0, 0.1)) : [...defaultPos];
+                        const rotDeg = Array.isArray(savedM.rotDeg) && savedM.rotDeg.length === 3 ? savedM.rotDeg.map((v) => roundToStep(Number(v) || 0, 0.1)) : [...defaultRot];
+                        const scale = typeof savedM.scale === "number" && Number.isFinite(savedM.scale) ? Math.max(0.1, roundToStep(savedM.scale, 0.1)) : 1.0;
+                        match = {
+                            id: savedM.id || `shape_${savedM.shapeType}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                            name: savedM.name || savedM.shapeType,
+                            shapeType: savedM.shapeType,
+                            object: mesh,
+                            pos,
+                            rotDeg,
+                            scale,
+                        };
+                        applyModelTransform(match);
+                        scene.add(mesh);
+                    }
+
+                    // 4. Recreate SampleCube.glb only if it was explicitly saved in the preset
+                    if (!match && (savedM.isSampleBox || savedM.id === "sample_box")) {
+                        match = createSampleCubeEntry({
+                            id: savedM.id || "sample_box",
+                            name: savedM.name || "SampleCube.glb",
+                            pos: savedM.pos,
+                            rotDeg: savedM.rotDeg,
+                            scale: savedM.scale,
+                        });
+                    }
+
                     if (match) {
+                        if (savedM.id && savedM.id !== match.id) {
+                            keyRemap.set(savedM.id, match.id);
+                        }
+                        if (savedM.name && !keyRemap.has(savedM.name)) {
+                            keyRemap.set(savedM.name, match.id);
+                        }
                         if (Array.isArray(savedM.pos) && savedM.pos.length === 3) {
                             match.pos = savedM.pos.map((v) => roundToStep(Number(v) || 0, 0.1));
                         }
@@ -2739,9 +3351,57 @@ function createStudioWidget(node) {
                         if (typeof savedM.scale === "number") {
                             match.scale = Math.max(0.1, roundToStep(savedM.scale, 0.1));
                         }
+                        if (typeof savedM.animEnabled === "boolean") {
+                            match.animEnabled = savedM.animEnabled;
+                        }
+                        if (typeof savedM.selectedClipIndex === "number" && Array.isArray(match.actions) && match.actions.length > 0) {
+                            const nextIdx = Math.max(0, Math.min(match.actions.length - 1, savedM.selectedClipIndex));
+                            match.selectedClipIndex = nextIdx;
+                            match.actions.forEach((act, i) => {
+                                if (i === nextIdx) {
+                                    act.enabled = true;
+                                    act.reset();
+                                    act.play();
+                                } else {
+                                    act.stop();
+                                }
+                            });
+                        }
                         applyModelTransform(match);
+                        orderedModels.push(match);
                     }
                 }
+
+                // Remove any models not present in the loaded preset (prevents default SampleCube.glb from resurrecting!)
+                rgbGizmo.detach();
+                for (const oldM of existingModels) {
+                    if (!reusedIds.has(oldM.id)) {
+                        oldM.mixer?.stopAllAction?.();
+                        scene.remove(oldM.object);
+                        disposeObject3D(oldM.object, orderedModels);
+                    }
+                }
+
+                state.models = orderedModels;
+                if (!state.models.some((m) => m.id === state.selectedModelId)) {
+                    state.selectedModelId = state.models[0]?.id ?? null;
+                }
+
+                if (keyRemap.size > 0) {
+                    for (const kf of state.keyframes) {
+                        if (!kf.objects || typeof kf.objects !== "object") continue;
+                        const remapped = {};
+                        for (const [k, v] of Object.entries(kf.objects)) {
+                            const targetKey = keyRemap.get(k) || k;
+                            remapped[targetKey] = v;
+                        }
+                        kf.objects = remapped;
+                    }
+                }
+
+                undoStack.length = 0;
+                redoStack.length = 0;
+                updateHistoryButtonsUI();
             }
 
             syncFromNodeWidgets();
@@ -2762,6 +3422,9 @@ function createStudioWidget(node) {
         const exactKf = state.keyframes.find((k) => k.frame === state.currentFrame);
         if (exactKf) {
             exactKf.fov = nextFov;
+        }
+        if (state.transformTarget === "camera") {
+            syncTransformInputs();
         }
     };
 
@@ -2794,6 +3457,9 @@ function createStudioWidget(node) {
             controls.target.set(0, 0.5, 0);
         }
         controls.update();
+        if (state.transformTarget === "camera") {
+            syncTransformInputs();
+        }
     };
 
     addKfBtn.onclick = () => {
@@ -3055,6 +3721,7 @@ function createStudioWidget(node) {
 
     updateHistoryButtonsUI();
     updateGizmoModeUI();
+    updateTransformTargetUI();
     refreshModelUI();
     renderMarkers();
     applyCameraForFrame(0);
@@ -3110,6 +3777,7 @@ function createStudioWidget(node) {
             m.mixer?.stopAllAction?.();
             disposeObject3D(m.object);
         }
+        glbAssetStore.clear();
         delete node._c3dResizeViewport;
         renderer.dispose();
         return prevOnRemoved?.apply(this, arguments);
