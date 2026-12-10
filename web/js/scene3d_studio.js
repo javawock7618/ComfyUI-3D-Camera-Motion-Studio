@@ -2144,8 +2144,10 @@ function createStudioWidget(node) {
         pathGuideGroup.visible = true;
 
         const pts = [];
-        const steps = Math.max(2, state.totalFrames);
-        for (let f = 0; f < steps; f++) {
+        const maxFrame = Math.max(1, state.totalFrames - 1);
+        const sampleCount = Math.min(Math.max(2, state.totalFrames), 240);
+        for (let i = 0; i < sampleCount; i++) {
+            const f = sampleCount <= 1 ? 0 : (i / (sampleCount - 1)) * maxFrame;
             const evalRes = evaluateCameraAtFrame(f);
             pts.push(new THREE.Vector3(...evalRes.camPos));
         }
@@ -3819,8 +3821,7 @@ function createStudioWidget(node) {
         renderRuler();
     };
 
-    async function uploadBatchToTemp(payloadObj) {
-        const fname = `studio_batch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`;
+    async function uploadJsonToTemp(fname, payloadObj) {
         const blob = new Blob([JSON.stringify(payloadObj)], { type: "application/json" });
         const formData = new FormData();
         formData.append("image", blob, fname);
@@ -3832,12 +3833,11 @@ function createStudioWidget(node) {
             body: formData,
         });
         if (!res.ok) {
-            throw new Error(`Temp batch upload failed: ${res.status}`);
+            throw new Error(`Temp upload failed (${fname}): HTTP ${res.status}`);
         }
         const info = await res.json();
         const savedName = info?.name || fname;
-        const savedSub = info?.subfolder ? `${info.subfolder}/${savedName}` : savedName;
-        return `studio_batch:${savedSub}`;
+        return info?.subfolder ? `${info.subfolder}/${savedName}` : savedName;
     }
 
     function setPayloadValue(payloadWidget, pointerOrJson) {
@@ -3862,6 +3862,7 @@ function createStudioWidget(node) {
             const payloadWidget = getWidget("frames_payload");
             const outW = state.width;
             const outH = state.height;
+            const totalF = state.totalFrames;
 
             const savedFrame = state.currentFrame;
             const savedPixelRatio = renderer.getPixelRatio();
@@ -3916,14 +3917,43 @@ function createStudioWidget(node) {
                 });
             }
 
-            const framesData = [];
+            // Stream rendered frames into temp chunks (<= 12MB or 24 frames per chunk)
+            // to stay well below ComfyUI's 100MB HTTP body limit and keep browser RAM low.
+            const MAX_CHUNK_BYTES = 12 * 1024 * 1024;
+            const MAX_CHUNK_FRAMES = 24;
+            const batchId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const uploadedChunks = [];
+            let chunkFrames = [];
+            let chunkBytes = 0;
+
+            const flushChunk = async () => {
+                if (chunkFrames.length === 0) return;
+                const chunkIdx = uploadedChunks.length;
+                const chunkName = `studio_chunk_${batchId}_${String(chunkIdx).padStart(4, "0")}.json`;
+                exportBtn.textContent = `Uploading #${chunkIdx + 1}...`;
+                const savedPath = await uploadJsonToTemp(chunkName, { frames: chunkFrames });
+                uploadedChunks.push(savedPath);
+                chunkFrames = [];
+                chunkBytes = 0;
+            };
+
             try {
-                for (let f = 0; f < state.totalFrames; f++) {
+                for (let f = 0; f < totalF; f++) {
+                    if (f % 4 === 0 || f === totalF - 1) {
+                        exportBtn.textContent = `Rendering ${f + 1}/${totalF}`;
+                    }
                     applyCameraForFrame(f);
                     renderer.render(scene, camera);
-                    framesData.push(renderer.domElement.toDataURL("image/png"));
-                    await new Promise((r) => setTimeout(r, 12));
+                    const dataUrl = renderer.domElement.toDataURL("image/png");
+                    chunkFrames.push(dataUrl);
+                    chunkBytes += dataUrl.length;
+
+                    if (chunkFrames.length >= MAX_CHUNK_FRAMES || chunkBytes >= MAX_CHUNK_BYTES) {
+                        await flushChunk();
+                    }
+                    await new Promise((r) => setTimeout(r, 4));
                 }
+                await flushChunk();
             } finally {
                 for (const item of savedMaterials) {
                     item.mesh.material = item.material;
@@ -3939,41 +3969,41 @@ function createStudioWidget(node) {
                 }
                 depthMat.dispose();
                 normalMat.dispose();
+                grid.visible = savedGridVisible;
+                renderer.setPixelRatio(savedPixelRatio);
+                camera.aspect = savedAspect;
+                camera.updateProjectionMatrix();
+                resizeViewport();
+                applyCameraForFrame(savedFrame);
+                rgbGizmo.visible = savedGizmoVisible;
+                pathGuideGroup.visible = savedPathVisible;
             }
-
-            grid.visible = savedGridVisible;
-            renderer.setPixelRatio(savedPixelRatio);
-            camera.aspect = savedAspect;
-            camera.updateProjectionMatrix();
-            resizeViewport();
-            applyCameraForFrame(savedFrame);
-            rgbGizmo.visible = savedGizmoVisible;
-            pathGuideGroup.visible = savedPathVisible;
 
             exportBtn.textContent = "Queueing...";
 
-            const batchObj = {
+            const manifestObj = {
+                version: 2,
                 width: outW,
                 height: outH,
                 fps: state.fps,
                 easing: state.easing,
                 grid: state.exportGrid,
-                frames: framesData,
+                total_frames: totalF,
+                chunks: uploadedChunks,
             };
 
-            let widgetVal = "";
-            try {
-                widgetVal = await uploadBatchToTemp(batchObj);
-            } catch (uploadErr) {
-                console.warn("[3D Camera Motion Studio] Fallback to inline payload:", uploadErr);
-                widgetVal = JSON.stringify(batchObj);
-            }
+            const manifestName = `studio_batch_${batchId}.json`;
+            const manifestPath = await uploadJsonToTemp(manifestName, manifestObj);
+            const widgetVal = `studio_batch:${manifestPath}`;
 
             setPayloadValue(payloadWidget, widgetVal);
 
             if (typeof app.queuePrompt === "function") {
                 await app.queuePrompt(0, 1);
             }
+        } catch (exportErr) {
+            console.error("[3D Camera Motion Studio] Export failed:", exportErr);
+            window.alert?.(`[3D Camera Motion Studio] Export failed: ${exportErr?.message || exportErr}`);
         } finally {
             state.isRendering = false;
             exportBtn.textContent = "Export Images";
