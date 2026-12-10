@@ -1440,6 +1440,48 @@ function createStudioWidget(node) {
         flex-shrink: 0;
     `;
 
+    const copyKfBtn = document.createElement("button");
+    copyKfBtn.type = "button";
+    copyKfBtn.title = "Copy keyframe at current frame (or Ctrl+Drag marker on timeline)";
+    copyKfBtn.setAttribute("aria-label", "Copy keyframe");
+    copyKfBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8.5" rx="1.2"/><path d="M3.5 10.5H3a1.2 1.2 0 0 1-1.2-1.2V3A1.2 1.2 0 0 1 3 1.8h6.3A1.2 1.2 0 0 1 10.5 3v.5"/></svg>`;
+    copyKfBtn.style.cssText = `
+        width: 24px;
+        height: 22px;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #2c7a7b;
+        color: #fff;
+        border: none;
+        border-radius: 4px;
+        cursor: pointer;
+        flex-shrink: 0;
+    `;
+
+    const pasteKfBtn = document.createElement("button");
+    pasteKfBtn.type = "button";
+    pasteKfBtn.title = "Paste copied keyframe to current frame";
+    pasteKfBtn.setAttribute("aria-label", "Paste keyframe");
+    pasteKfBtn.disabled = true;
+    pasteKfBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 2.5h5a1 1 0 0 1 1 1v1h-7v-1a1 1 0 0 1 1-1Z"/><path d="M4.5 3.5H3.8A1.3 1.3 0 0 0 2.5 4.8v8.4a1.3 1.3 0 0 0 1.3 1.3h8.4a1.3 1.3 0 0 0 1.3-1.3V4.8a1.3 1.3 0 0 0-1.3-1.3h-.7"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>`;
+    pasteKfBtn.style.cssText = `
+        width: 24px;
+        height: 22px;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #2c7a7b;
+        color: #fff;
+        border: none;
+        border-radius: 4px;
+        cursor: pointer;
+        opacity: 0.4;
+        flex-shrink: 0;
+    `;
+
     const resetTargetBtn = document.createElement("button");
     resetTargetBtn.textContent = "◎ Tgt";
     resetTargetBtn.title = "Snap camera target to selected model or scene origin [0, 0.5, 0]";
@@ -1523,6 +1565,8 @@ function createStudioWidget(node) {
     leftControls.appendChild(nextKfBtn);
     leftControls.appendChild(addKfBtn);
     leftControls.appendChild(updateKfBtn);
+    leftControls.appendChild(copyKfBtn);
+    leftControls.appendChild(pasteKfBtn);
     leftControls.appendChild(delKfBtn);
     leftControls.appendChild(resetKfBtn);
     leftControls.appendChild(resetTargetBtn);
@@ -1685,6 +1729,27 @@ function createStudioWidget(node) {
     const undoStack = [];
     const redoStack = [];
     let isApplyingHistory = false;
+    let copiedKeyframe = null;
+
+    function cloneKeyframeData(kf, targetFrame = kf.frame) {
+        return {
+            frame: targetFrame,
+            camPos: Array.isArray(kf.camPos) ? [...kf.camPos] : [camera.position.x, camera.position.y, camera.position.z],
+            target: Array.isArray(kf.target) ? [...kf.target] : [controls.target.x, controls.target.y, controls.target.z],
+            easing: kf.easing || state.easing || "Ease In-Out",
+            fov: typeof kf.fov === "number" && Number.isFinite(kf.fov) ? kf.fov : (camera.fov || 45),
+            objects: kf.objects && typeof kf.objects === "object" ? JSON.parse(JSON.stringify(kf.objects)) : null,
+        };
+    }
+
+    function updateKeyframeCopyButtonsUI() {
+        const canPaste = Boolean(copiedKeyframe) && !state.isRendering;
+        pasteKfBtn.disabled = !canPaste;
+        pasteKfBtn.style.opacity = canPaste ? "1" : "0.4";
+        pasteKfBtn.title = copiedKeyframe
+            ? `Paste copied keyframe (from Frame ${copiedKeyframe.frame}) to current frame`
+            : "Paste copied keyframe to current frame";
+    }
 
     function makeUniqueModelName(baseName) {
         const raw = String(baseName || "Object").trim() || "Object";
@@ -2432,7 +2497,7 @@ function createStudioWidget(node) {
             const pct = (kf.frame / maxF) * 100;
             const kfEase = kf.easing || state.easing || "Linear";
             const dot = document.createElement("div");
-            dot.title = `Keyframe @ Frame ${kf.frame} (${kfEase}) — Drag left/right to move`;
+            dot.title = `Keyframe @ Frame ${kf.frame} (${kfEase}) — Drag to move / Ctrl+Drag to copy`;
             dot.style.cssText = `
                 position: absolute;
                 left: ${pct}%;
@@ -2456,16 +2521,31 @@ function createStudioWidget(node) {
                 setPlaying(false);
                 const startX = e.clientX;
                 const origFrame = kf.frame;
+                const isCopyDrag = Boolean(e.ctrlKey || e.metaKey);
+                let activeKf = kf;
+                let ghostOrigDot = null;
                 let hasMoved = false;
                 let dragHistoryPushed = false;
-                dot.style.background = "#63b3ed";
-                document.body.style.cursor = "ew-resize";
+                dot.style.background = isCopyDrag ? "#4fd1c5" : "#63b3ed";
+                document.body.style.cursor = isCopyDrag ? "copy" : "ew-resize";
 
                 const computeFrameFromClientX = (clientX) => {
                     const rect = markersLayer.getBoundingClientRect();
                     const w = Math.max(1, rect.width);
                     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / w));
                     return Math.round(ratio * maxF);
+                };
+
+                const findFreeFrame = (desiredFrame, ignoreKf) => {
+                    const occupied = (f) => state.keyframes.some((other) => other !== ignoreKf && other.frame === f);
+                    if (!occupied(desiredFrame)) return desiredFrame;
+                    for (let offset = 1; offset <= maxF; offset++) {
+                        const candUp = desiredFrame + offset;
+                        if (candUp <= maxF && !occupied(candUp)) return candUp;
+                        const candDown = desiredFrame - offset;
+                        if (candDown >= 0 && !occupied(candDown)) return candDown;
+                    }
+                    return null;
                 };
 
                 const onMouseMove = (ev) => {
@@ -2476,43 +2556,47 @@ function createStudioWidget(node) {
                         hasMoved = true;
                     }
                     if (!hasMoved) return;
+
+                    let desiredFrame = computeFrameFromClientX(ev.clientX);
+
                     if (!dragHistoryPushed) {
-                        pushHistoryState();
+                        if (isCopyDrag) {
+                            const freeSlot = findFreeFrame(desiredFrame, null);
+                            if (freeSlot === null) return;
+                            pushHistoryState();
+                            activeKf = cloneKeyframeData(kf, freeSlot);
+                            state.keyframes.push(activeKf);
+                            // Keep a visual marker at the original frame while dragging the copy
+                            ghostOrigDot = document.createElement("div");
+                            ghostOrigDot.style.cssText = `
+                                position: absolute;
+                                left: ${(origFrame / maxF) * 100}%;
+                                top: 1px;
+                                transform: translateX(-50%) rotate(45deg);
+                                width: 8px;
+                                height: 8px;
+                                background: #f6e05e;
+                                border: 1px solid #111;
+                                border-radius: 1px;
+                                pointer-events: none;
+                                opacity: 0.85;
+                            `;
+                            markersLayer.appendChild(ghostOrigDot);
+                            desiredFrame = freeSlot;
+                        } else {
+                            pushHistoryState();
+                        }
                         dragHistoryPushed = true;
                     }
 
-                    let nextFrame = computeFrameFromClientX(ev.clientX);
-                    const occupiedByOther = state.keyframes.some(
-                        (other) => other !== kf && other.frame === nextFrame
-                    );
-                    if (occupiedByOther) {
-                        let resolved = null;
-                        for (let offset = 1; offset <= maxF; offset++) {
-                            const candUp = nextFrame + offset;
-                            if (
-                                candUp <= maxF &&
-                                !state.keyframes.some((other) => other !== kf && other.frame === candUp)
-                            ) {
-                                resolved = candUp;
-                                break;
-                            }
-                            const candDown = nextFrame - offset;
-                            if (
-                                candDown >= 0 &&
-                                !state.keyframes.some((other) => other !== kf && other.frame === candDown)
-                            ) {
-                                resolved = candDown;
-                                break;
-                            }
-                        }
-                        nextFrame = resolved !== null ? resolved : origFrame;
-                    }
+                    const resolved = findFreeFrame(desiredFrame, activeKf);
+                    const nextFrame = resolved !== null ? resolved : activeKf.frame;
 
-                    kf.frame = nextFrame;
-                    const newPct = (kf.frame / maxF) * 100;
+                    activeKf.frame = nextFrame;
+                    const newPct = (activeKf.frame / maxF) * 100;
                     dot.style.left = `${newPct}%`;
-                    dot.title = `Keyframe @ Frame ${kf.frame} (${kfEase}) — Drag left/right to move`;
-                    applyCameraForFrame(kf.frame);
+                    dot.title = `Keyframe @ Frame ${activeKf.frame} (${kfEase}) — Drag to move / Ctrl+Drag to copy`;
+                    applyCameraForFrame(activeKf.frame);
                     renderRuler();
                     updateCameraPathVisuals();
                 };
@@ -2525,13 +2609,13 @@ function createStudioWidget(node) {
                     window.removeEventListener("mousemove", onMouseMove, true);
                     window.removeEventListener("mouseup", onMouseUp, true);
 
-                    if (!hasMoved) {
+                    if (!hasMoved || !dragHistoryPushed) {
                         applyCameraForFrame(kf.frame);
                         renderMarkers();
                     } else {
                         state.keyframes.sort((a, b) => a.frame - b.frame);
                         renderMarkers();
-                        applyCameraForFrame(kf.frame);
+                        applyCameraForFrame(activeKf.frame);
                         updateCameraPathVisuals();
                     }
                 };
@@ -3516,6 +3600,47 @@ function createStudioWidget(node) {
         updateCameraPathVisuals();
     };
 
+    copyKfBtn.onclick = () => {
+        if (state.isRendering) return;
+        const f = state.currentFrame;
+        const exactKf = state.keyframes.find((k) => k.frame === f);
+        if (exactKf) {
+            copiedKeyframe = cloneKeyframeData(exactKf, f);
+        } else {
+            copiedKeyframe = {
+                frame: f,
+                camPos: [camera.position.x, camera.position.y, camera.position.z],
+                target: [controls.target.x, controls.target.y, controls.target.z],
+                easing: state.easing || "Ease In-Out",
+                fov: camera.fov || 45,
+                objects: snapshotObjectsState(),
+            };
+        }
+        updateKeyframeCopyButtonsUI();
+        copyKfBtn.style.background = "#38a169";
+        window.setTimeout(() => {
+            copyKfBtn.style.background = "#2c7a7b";
+        }, 220);
+    };
+
+    pasteKfBtn.onclick = () => {
+        if (!copiedKeyframe || state.isRendering) return;
+        setPlaying(false);
+        pushHistoryState();
+        const f = state.currentFrame;
+        const pasted = cloneKeyframeData(copiedKeyframe, f);
+        const existingIdx = state.keyframes.findIndex((k) => k.frame === f);
+        if (existingIdx >= 0) {
+            state.keyframes[existingIdx] = pasted;
+        } else {
+            state.keyframes.push(pasted);
+            state.keyframes.sort((a, b) => a.frame - b.frame);
+        }
+        renderMarkers();
+        applyCameraForFrame(f);
+        updateCameraPathVisuals();
+    };
+
     delKfBtn.onclick = () => {
         if (state.keyframes.length <= 1) return;
         pushHistoryState();
@@ -3720,6 +3845,7 @@ function createStudioWidget(node) {
     }, 150);
 
     updateHistoryButtonsUI();
+    updateKeyframeCopyButtonsUI();
     updateGizmoModeUI();
     updateTransformTargetUI();
     refreshModelUI();
