@@ -19,7 +19,7 @@ class Camera3DStudioNode:
             "required": {
                 "width": ("INT", {"default": 512, "min": 64, "max": 2048, "step": 8}),
                 "height": ("INT", {"default": 512, "min": 64, "max": 2048, "step": 8}),
-                "total_frames": ("INT", {"default": 24, "min": 2, "max": 300, "step": 1}),
+                "total_frames": ("INT", {"default": 24, "min": 2, "max": 2048, "step": 1}),
                 "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.1}),
             },
             "optional": {

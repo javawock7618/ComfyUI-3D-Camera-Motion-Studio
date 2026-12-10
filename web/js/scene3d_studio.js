@@ -16,6 +16,22 @@ function isSizeArrayLike(val) {
     return val != null && typeof val.length === "number" && val.length >= 2;
 }
 
+function isLiveGraphNode(node) {
+    return Boolean(node && node.graph != null);
+}
+
+function normalizeScaleVec(val) {
+    if (Array.isArray(val) && val.length >= 3) {
+        return [
+            Math.max(0.1, roundToStep(Number(val[0]) || 1, 0.1)),
+            Math.max(0.1, roundToStep(Number(val[1]) || 1, 0.1)),
+            Math.max(0.1, roundToStep(Number(val[2]) || 1, 0.1)),
+        ];
+    }
+    const s = typeof val === "number" && Number.isFinite(val) ? Math.max(0.1, roundToStep(val, 0.1)) : 1.0;
+    return [s, s, s];
+}
+
 function isVueNodesMode(el = null) {
     try {
         if (el && typeof el.closest === "function" && el.closest(".lg-node-widget, .lg-node")) {
@@ -552,6 +568,7 @@ function createStudioWidget(node) {
         models: [],
         selectedModelId: null,
         transformTarget: "object",
+        scaleLinked: false,
         gizmoMode: "translate",
         width: 512,
         height: 512,
@@ -915,7 +932,7 @@ function createStudioWidget(node) {
         font-size: 10.5px;
     `;
 
-    function makeCompactAxisInput(axisLabel, axisColor, initialStep, getCurrentValue, onChange) {
+    function makeCompactAxisInput(axisLabel, axisColor, initialStep, getCurrentValue, onChange, dragHooks = null) {
         let currentStep = initialStep;
 
         const cell = document.createElement("div");
@@ -978,7 +995,7 @@ function createStudioWidget(node) {
             const dx = e.clientX - startX;
             const stepsDelta = Math.round(dx / pxPerStep);
             const nextVal = roundToStep(startValue + stepsDelta * currentStep, currentStep);
-            onChange(nextVal);
+            onChange(nextVal, { isDrag: true, startValue });
         };
 
         const onMouseUp = (e) => {
@@ -988,6 +1005,7 @@ function createStudioWidget(node) {
             document.body.style.cursor = "";
             window.removeEventListener("mousemove", onMouseMove, true);
             window.removeEventListener("mouseup", onMouseUp, true);
+            dragHooks?.onDragEnd?.();
             if (e) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -1003,6 +1021,7 @@ function createStudioWidget(node) {
             isDragging = true;
             startX = e.clientX;
             startValue = roundToStep(getCurrentValue(), currentStep);
+            dragHooks?.onDragStart?.(startValue);
             tag.style.background = "rgba(49, 130, 206, 0.38)";
             document.body.style.cursor = "ew-resize";
             window.addEventListener("mousemove", onMouseMove, true);
@@ -1148,36 +1167,110 @@ function createStudioWidget(node) {
     );
     rotGrid.append(rotXInput.cell, rotYInput.cell, rotZInput.cell);
 
-    // Scale / FOV + Reset on a single compact row
-    const scaleResetRow = document.createElement("div");
-    scaleResetRow.style.cssText = "display: flex; gap: 4px; align-items: center; margin-top: 2px;";
+    // Compact 3-column Scale row (Object mode) with Link toggle + Reset button in header
+    const scaleHeaderRow = document.createElement("div");
+    scaleHeaderRow.style.cssText = "display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 1px;";
+    const scaleHeaderLeft = document.createElement("div");
+    scaleHeaderLeft.style.cssText = "display: flex; align-items: center; gap: 4px; min-width: 0;";
+    const scaleHeader = document.createElement("div");
+    scaleHeader.textContent = "Scale";
+    scaleHeader.style.cssText = "color: #9aa2b4; font-size: 10px; white-space: nowrap;";
 
-    const scaleInput = makeCompactAxisInput(
-        "Scale",
-        "#cbd5e0",
-        0.1,
-        () =>
-            state.transformTarget === "camera"
-                ? camera.fov
-                : state.models.find((m) => m.id === state.selectedModelId)?.scale ?? 1,
-        (v) => (state.transformTarget === "camera" ? updateCameraTransform("fov", v) : updateSelectedModel("scale", v))
-    );
+    const LINK_ON_SVG = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6.8 9.2a3.2 3.2 0 0 0 4.5 0l2-2a3.2 3.2 0 0 0-4.5-4.5L7.6 3.9"/><path d="M9.2 6.8a3.2 3.2 0 0 0-4.5 0l-2 2a3.2 3.2 0 0 0 4.5 4.5l1.2-1.2"/></svg>`;
+    const LINK_OFF_SVG = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9.8 6.2l2.4-2.4a2.8 2.8 0 1 1 4 4L14 10" transform="translate(-1.5 0)"/><path d="M6.2 9.8l-2.4 2.4a2.8 2.8 0 1 1-4-4L2 6" transform="translate(1.5 0)"/><path d="M2.5 2.5l11 11"/></svg>`;
+
+    const scaleLinkBtn = document.createElement("button");
+    scaleLinkBtn.type = "button";
+    scaleLinkBtn.innerHTML = LINK_OFF_SVG;
+    scaleLinkBtn.title = "Scale Link: OFF (Edit X / Y / Z individually) — Click to lock aspect ratio";
+    scaleLinkBtn.setAttribute("aria-label", "Toggle Scale aspect ratio link");
+    scaleLinkBtn.style.cssText = `
+        width: 20px;
+        height: 18px;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #2d3748;
+        color: #a0aec0;
+        border: 1px solid #4a5568;
+        border-radius: 3px;
+        cursor: pointer;
+        flex-shrink: 0;
+    `;
+    scaleHeaderLeft.append(scaleHeader, scaleLinkBtn);
 
     const resetTransformBtn = document.createElement("button");
     resetTransformBtn.textContent = "Reset";
     resetTransformBtn.title = "Reset Position, Rotation, and Scale";
     resetTransformBtn.style.cssText = `
-        padding: 3px 8px;
+        padding: 2px 7px;
         background: #2d3748;
         color: #e2e8f0;
         border: 1px solid #4a5568;
         border-radius: 3px;
         cursor: pointer;
-        font-size: 10px;
+        font-size: 9.5px;
         font-weight: bold;
         flex-shrink: 0;
     `;
-    scaleResetRow.append(scaleInput.cell, resetTransformBtn);
+    scaleHeaderRow.append(scaleHeaderLeft, resetTransformBtn);
+
+    const scaleGrid = document.createElement("div");
+    scaleGrid.style.cssText = "display: flex; gap: 3px;";
+
+    let scaleDragBase = null;
+    let scaleDragHistoryPushed = false;
+    const scaleDragHooks = {
+        onDragStart() {
+            const sel = state.models.find((m) => m.id === state.selectedModelId);
+            scaleDragBase = sel ? [...normalizeScaleVec(sel.scale)] : null;
+            scaleDragHistoryPushed = false;
+        },
+        onDragEnd() {
+            scaleDragBase = null;
+            scaleDragHistoryPushed = false;
+        },
+    };
+
+    const scaleXInput = makeCompactAxisInput(
+        "X",
+        "#fc8181",
+        0.1,
+        () => normalizeScaleVec(state.models.find((m) => m.id === state.selectedModelId)?.scale)[0],
+        (v, meta) => updateSelectedModel("sx", v, meta),
+        scaleDragHooks
+    );
+    const scaleYInput = makeCompactAxisInput(
+        "Y",
+        "#68d391",
+        0.1,
+        () => normalizeScaleVec(state.models.find((m) => m.id === state.selectedModelId)?.scale)[1],
+        (v, meta) => updateSelectedModel("sy", v, meta),
+        scaleDragHooks
+    );
+    const scaleZInput = makeCompactAxisInput(
+        "Z",
+        "#63b3ed",
+        0.1,
+        () => normalizeScaleVec(state.models.find((m) => m.id === state.selectedModelId)?.scale)[2],
+        (v, meta) => updateSelectedModel("sz", v, meta),
+        scaleDragHooks
+    );
+    scaleGrid.append(scaleXInput.cell, scaleYInput.cell, scaleZInput.cell);
+
+    // Camera FOV row (shown in Camera mode)
+    const camFovRow = document.createElement("div");
+    camFovRow.style.cssText = "display: none; gap: 4px; align-items: center; margin-top: 2px;";
+
+    const camFovInput = makeCompactAxisInput(
+        "FOV",
+        "#cbd5e0",
+        1.0,
+        () => camera.fov,
+        (v) => updateCameraTransform("fov", v)
+    );
+    camFovRow.append(camFovInput.cell);
 
     const presetBox = document.createElement("div");
     presetBox.style.cssText = `
@@ -1230,7 +1323,7 @@ function createStudioWidget(node) {
     presetBox.appendChild(presetTitle);
     presetBox.appendChild(presetBtnRow);
 
-    transformBox.append(transformTargetRow, posHeader, posGrid, rotHeader, rotGrid, scaleResetRow);
+    transformBox.append(transformTargetRow, posHeader, posGrid, rotHeader, rotGrid, scaleHeaderRow, scaleGrid, camFovRow);
 
     rightPanel.appendChild(rightTitle);
     rightPanel.appendChild(modelBtnRow);
@@ -1775,7 +1868,7 @@ function createStudioWidget(node) {
             objects[key] = {
                 pos: Array.isArray(m.pos) ? [...m.pos] : [0, 0, 0],
                 rotDeg: Array.isArray(m.rotDeg) ? [...m.rotDeg] : [0, 0, 0],
-                scale: typeof m.scale === "number" ? m.scale : 1.0,
+                scale: normalizeScaleVec(m.scale),
             };
         }
         return {
@@ -1831,7 +1924,7 @@ function createStudioWidget(node) {
                     if (!st) continue;
                     m.pos = [...st.pos];
                     m.rotDeg = [...st.rotDeg];
-                    m.scale = st.scale;
+                    m.scale = normalizeScaleVec(st.scale);
                     applyModelTransform(m);
                 }
             }
@@ -1902,7 +1995,7 @@ function createStudioWidget(node) {
             snap[key] = {
                 pos: Array.isArray(m.pos) ? [...m.pos] : [0, 0, 0],
                 rotDeg: Array.isArray(m.rotDeg) ? [...m.rotDeg] : [0, 0, 0],
-                scale: typeof m.scale === "number" ? m.scale : 1.0,
+                scale: normalizeScaleVec(m.scale),
             };
         }
         return snap;
@@ -1927,8 +2020,8 @@ function createStudioWidget(node) {
                 const nPos = n.pos || [0, 0, 0];
                 const pRot = p.rotDeg || [0, 0, 0];
                 const nRot = n.rotDeg || [0, 0, 0];
-                const pScale = typeof p.scale === "number" ? p.scale : 1.0;
-                const nScale = typeof n.scale === "number" ? n.scale : 1.0;
+                const pScale = normalizeScaleVec(p.scale);
+                const nScale = normalizeScaleVec(n.scale);
                 result[name] = {
                     pos: [
                         pPos[0] + (nPos[0] - pPos[0]) * t,
@@ -1940,19 +2033,23 @@ function createStudioWidget(node) {
                         pRot[1] + (nRot[1] - pRot[1]) * t,
                         pRot[2] + (nRot[2] - pRot[2]) * t,
                     ],
-                    scale: pScale + (nScale - pScale) * t,
+                    scale: [
+                        pScale[0] + (nScale[0] - pScale[0]) * t,
+                        pScale[1] + (nScale[1] - pScale[1]) * t,
+                        pScale[2] + (nScale[2] - pScale[2]) * t,
+                    ],
                 };
             } else if (p) {
                 result[name] = {
                     pos: Array.isArray(p.pos) ? [...p.pos] : [0, 0, 0],
                     rotDeg: Array.isArray(p.rotDeg) ? [...p.rotDeg] : [0, 0, 0],
-                    scale: typeof p.scale === "number" ? p.scale : 1.0,
+                    scale: normalizeScaleVec(p.scale),
                 };
             } else if (n) {
                 result[name] = {
                     pos: Array.isArray(n.pos) ? [...n.pos] : [0, 0, 0],
                     rotDeg: Array.isArray(n.rotDeg) ? [...n.rotDeg] : [0, 0, 0],
-                    scale: typeof n.scale === "number" ? n.scale : 1.0,
+                    scale: normalizeScaleVec(n.scale),
                 };
             }
         }
@@ -1969,7 +2066,7 @@ function createStudioWidget(node) {
             if (!st) continue;
             m.pos = [...st.pos];
             m.rotDeg = [...st.rotDeg];
-            m.scale = st.scale;
+            m.scale = normalizeScaleVec(st.scale);
             applyModelTransform(m);
             if (m.id === state.selectedModelId) {
                 selectedChanged = true;
@@ -2097,7 +2194,7 @@ function createStudioWidget(node) {
                 THREE.MathUtils.radToDeg(obj.rotation.y),
                 THREE.MathUtils.radToDeg(obj.rotation.z),
             ];
-            entry.scale = obj.scale.x;
+            entry.scale = [obj.scale.x, obj.scale.y, obj.scale.z];
             syncTransformInputs(entry);
         },
         (e, currentObj) => {
@@ -2261,7 +2358,7 @@ function createStudioWidget(node) {
         object: sampleMesh,
         pos: [0, 0.5, 0],
         rotDeg: [0, 0, 0],
-        scale: 1,
+        scale: [1, 1, 1],
     });
     state.selectedModelId = "sample_box";
 
@@ -2717,8 +2814,10 @@ function createStudioWidget(node) {
             rotXInput.setStep(0.1);
             rotYInput.setStep(0.1);
             rotZInput.setStep(0.1);
-            scaleInput.setLabel("FOV");
-            scaleInput.setStep(1.0);
+            scaleHeader.textContent = "Camera Lens";
+            scaleLinkBtn.style.display = "none";
+            scaleGrid.style.display = "none";
+            camFovRow.style.display = "flex";
             resetTransformBtn.title = "Reset Camera Position, Target, and FOV";
         } else {
             posHeader.textContent = "Position";
@@ -2726,12 +2825,33 @@ function createStudioWidget(node) {
             rotXInput.setStep(1.0);
             rotYInput.setStep(1.0);
             rotZInput.setStep(1.0);
-            scaleInput.setLabel("Scale");
-            scaleInput.setStep(0.1);
+            scaleLinkBtn.style.display = "flex";
+            scaleGrid.style.display = "flex";
+            camFovRow.style.display = "none";
             resetTransformBtn.title = "Reset Position, Rotation, and Scale";
+            updateScaleLinkUI();
         }
         syncTransformInputs();
     }
+
+    function updateScaleLinkUI() {
+        const linked = Boolean(state.scaleLinked);
+        scaleLinkBtn.innerHTML = linked ? LINK_ON_SVG : LINK_OFF_SVG;
+        scaleLinkBtn.style.background = linked ? "#3182ce" : "#2d3748";
+        scaleLinkBtn.style.color = linked ? "#fff" : "#a0aec0";
+        scaleLinkBtn.style.borderColor = linked ? "#63b3ed" : "#4a5568";
+        scaleLinkBtn.title = linked
+            ? "Scale Link: ON (Uniform aspect-ratio scaling) — Click to edit X / Y / Z individually"
+            : "Scale Link: OFF (Edit X / Y / Z individually) — Click to lock aspect ratio";
+        if (state.transformTarget !== "camera") {
+            scaleHeader.textContent = linked ? "Scale (Link)" : "Scale (X/Y/Z)";
+        }
+    }
+
+    scaleLinkBtn.onclick = () => {
+        state.scaleLinked = !state.scaleLinked;
+        updateScaleLinkUI();
+    };
 
     targetObjBtn.onclick = () => {
         state.transformTarget = "object";
@@ -2760,7 +2880,7 @@ function createStudioWidget(node) {
         resetTransformBtn.disabled = !inputsEnabled;
         resetTransformBtn.style.opacity = inputsEnabled ? "1" : "0.45";
 
-        const allInputs = [posXInput, posYInput, posZInput, rotXInput, rotYInput, rotZInput, scaleInput];
+        const allInputs = [posXInput, posYInput, posZInput, rotXInput, rotYInput, rotZInput, scaleXInput, scaleYInput, scaleZInput, camFovInput];
         for (const item of allInputs) {
             item.setDisabled(!inputsEnabled);
         }
@@ -2772,15 +2892,18 @@ function createStudioWidget(node) {
             if (document.activeElement !== rotXInput.inp) rotXInput.inp.value = roundToStep(controls.target.x, 0.1).toFixed(1);
             if (document.activeElement !== rotYInput.inp) rotYInput.inp.value = roundToStep(controls.target.y, 0.1).toFixed(1);
             if (document.activeElement !== rotZInput.inp) rotZInput.inp.value = roundToStep(controls.target.z, 0.1).toFixed(1);
-            if (document.activeElement !== scaleInput.inp) scaleInput.inp.value = roundToStep(camera.fov, 1).toFixed(0);
+            if (document.activeElement !== camFovInput.inp) camFovInput.inp.value = roundToStep(camera.fov, 1).toFixed(0);
         } else if (selected) {
+            const sc = normalizeScaleVec(selected.scale);
             if (document.activeElement !== posXInput.inp) posXInput.inp.value = roundToStep(selected.pos[0], 0.1).toFixed(1);
             if (document.activeElement !== posYInput.inp) posYInput.inp.value = roundToStep(selected.pos[1], 0.1).toFixed(1);
             if (document.activeElement !== posZInput.inp) posZInput.inp.value = roundToStep(selected.pos[2], 0.1).toFixed(1);
             if (document.activeElement !== rotXInput.inp) rotXInput.inp.value = roundToStep(selected.rotDeg[0], 1).toFixed(0);
             if (document.activeElement !== rotYInput.inp) rotYInput.inp.value = roundToStep(selected.rotDeg[1], 1).toFixed(0);
             if (document.activeElement !== rotZInput.inp) rotZInput.inp.value = roundToStep(selected.rotDeg[2], 1).toFixed(0);
-            if (document.activeElement !== scaleInput.inp) scaleInput.inp.value = roundToStep(selected.scale, 0.1).toFixed(1);
+            if (document.activeElement !== scaleXInput.inp) scaleXInput.inp.value = sc[0].toFixed(1);
+            if (document.activeElement !== scaleYInput.inp) scaleYInput.inp.value = sc[1].toFixed(1);
+            if (document.activeElement !== scaleZInput.inp) scaleZInput.inp.value = sc[2].toFixed(1);
         } else {
             for (const item of allInputs) {
                 item.inp.value = "";
@@ -2828,7 +2951,7 @@ function createStudioWidget(node) {
                 selected.pos?.[2] ?? 0,
             ],
             rotDeg: Array.isArray(selected.rotDeg) ? [...selected.rotDeg] : [0, 0, 0],
-            scale: typeof selected.scale === "number" ? selected.scale : 1.0,
+            scale: normalizeScaleVec(selected.scale),
             mixer,
             clips,
             actions,
@@ -2988,21 +3111,52 @@ function createStudioWidget(node) {
             THREE.MathUtils.degToRad(modelEntry.rotDeg[1]),
             THREE.MathUtils.degToRad(modelEntry.rotDeg[2])
         );
-        modelEntry.object.scale.setScalar(modelEntry.scale);
+        const [sx, sy, sz] = normalizeScaleVec(modelEntry.scale);
+        modelEntry.scale = [sx, sy, sz];
+        modelEntry.object.scale.set(sx, sy, sz);
     }
 
-    function updateSelectedModel(axis, val) {
+    function updateSelectedModel(axis, val, meta = null) {
         const selected = state.models.find((m) => m.id === state.selectedModelId);
         if (!selected) return;
-        pushHistoryState();
+        const isScaleAxis = axis === "sx" || axis === "sy" || axis === "sz";
+        if (isScaleAxis && meta?.isDrag) {
+            if (!scaleDragHistoryPushed) {
+                pushHistoryState();
+                scaleDragHistoryPushed = true;
+            }
+        } else {
+            pushHistoryState();
+        }
 
+        selected.scale = normalizeScaleVec(selected.scale);
         if (axis === "x") selected.pos[0] = roundToStep(val, 0.1);
         if (axis === "y") selected.pos[1] = roundToStep(val, 0.1);
         if (axis === "z") selected.pos[2] = roundToStep(val, 0.1);
         if (axis === "rx") selected.rotDeg[0] = roundToStep(val, 0.1);
         if (axis === "ry") selected.rotDeg[1] = roundToStep(val, 0.1);
         if (axis === "rz") selected.rotDeg[2] = roundToStep(val, 0.1);
-        if (axis === "scale") selected.scale = Math.max(0.1, roundToStep(val, 0.1));
+        if (isScaleAxis) {
+            const axisIdx = axis === "sx" ? 0 : axis === "sy" ? 1 : 2;
+            const nextAxisVal = Math.max(0.1, roundToStep(val, 0.1));
+            if (state.scaleLinked) {
+                const base = meta?.isDrag && Array.isArray(scaleDragBase) ? scaleDragBase : selected.scale;
+                const baseAxis = Math.max(0.01, Number(base[axisIdx]) || 1);
+                const ratio = nextAxisVal / baseAxis;
+                selected.scale = [
+                    Math.max(0.1, roundToStep(base[0] * ratio, 0.1)),
+                    Math.max(0.1, roundToStep(base[1] * ratio, 0.1)),
+                    Math.max(0.1, roundToStep(base[2] * ratio, 0.1)),
+                ];
+                selected.scale[axisIdx] = nextAxisVal;
+            } else {
+                selected.scale[axisIdx] = nextAxisVal;
+            }
+        }
+        if (axis === "scale") {
+            const s = Math.max(0.1, roundToStep(val, 0.1));
+            selected.scale = [s, s, s];
+        }
 
         applyModelTransform(selected);
         syncTransformInputs(selected);
@@ -3057,7 +3211,7 @@ function createStudioWidget(node) {
         pushHistoryState();
         selected.pos = [0, 0, 0];
         selected.rotDeg = [0, 0, 0];
-        selected.scale = 1.0;
+        selected.scale = [1, 1, 1];
         applyModelTransform(selected);
         syncTransformInputs(selected);
         attachGizmoToSelected();
@@ -3107,7 +3261,7 @@ function createStudioWidget(node) {
         const { mesh, defaultPos, defaultRot } = buildShapeMesh(normalized);
         const pos = Array.isArray(customPos) && customPos.length === 3 ? customPos.map(Number) : [...defaultPos];
         const rotDeg = Array.isArray(customRot) && customRot.length === 3 ? customRot.map(Number) : [...defaultRot];
-        const scale = typeof customScale === "number" && Number.isFinite(customScale) ? Math.max(0.1, customScale) : 1.0;
+        const scale = normalizeScaleVec(customScale);
 
         const id = `shape_${normalized}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const entry = {
@@ -3162,7 +3316,7 @@ function createStudioWidget(node) {
             object: obj,
             pos: Array.isArray(options.pos) && options.pos.length === 3 ? options.pos.map((v) => roundToStep(Number(v) || 0, 0.1)) : [0, 0, 0],
             rotDeg: Array.isArray(options.rotDeg) && options.rotDeg.length === 3 ? options.rotDeg.map((v) => roundToStep(Number(v) || 0, 0.1)) : [0, 0, 0],
-            scale: typeof options.scale === "number" && Number.isFinite(options.scale) ? Math.max(0.1, roundToStep(options.scale, 0.1)) : 1,
+            scale: normalizeScaleVec(options.scale),
             mixer,
             clips: safeClips,
             actions,
@@ -3185,7 +3339,7 @@ function createStudioWidget(node) {
             object: mesh,
             pos: Array.isArray(options.pos) && options.pos.length === 3 ? options.pos.map((v) => roundToStep(Number(v) || 0, 0.1)) : [0, 0.5, 0],
             rotDeg: Array.isArray(options.rotDeg) && options.rotDeg.length === 3 ? options.rotDeg.map((v) => roundToStep(Number(v) || 0, 0.1)) : [0, 0, 0],
-            scale: typeof options.scale === "number" && Number.isFinite(options.scale) ? Math.max(0.1, roundToStep(options.scale, 0.1)) : 1,
+            scale: normalizeScaleVec(options.scale),
         };
         applyModelTransform(entry);
         return entry;
@@ -3257,7 +3411,7 @@ function createStudioWidget(node) {
                 animEnabled: m.animEnabled !== false,
                 pos: [...m.pos],
                 rotDeg: [...m.rotDeg],
-                scale: m.scale,
+                scale: normalizeScaleVec(m.scale),
             })),
         };
         const blob = new Blob([JSON.stringify(presetData, null, 2)], { type: "application/json" });
@@ -3388,7 +3542,7 @@ function createStudioWidget(node) {
                         const { mesh, defaultPos, defaultRot } = buildShapeMesh(savedM.shapeType);
                         const pos = Array.isArray(savedM.pos) && savedM.pos.length === 3 ? savedM.pos.map((v) => roundToStep(Number(v) || 0, 0.1)) : [...defaultPos];
                         const rotDeg = Array.isArray(savedM.rotDeg) && savedM.rotDeg.length === 3 ? savedM.rotDeg.map((v) => roundToStep(Number(v) || 0, 0.1)) : [...defaultRot];
-                        const scale = typeof savedM.scale === "number" && Number.isFinite(savedM.scale) ? Math.max(0.1, roundToStep(savedM.scale, 0.1)) : 1.0;
+                        const scale = normalizeScaleVec(savedM.scale);
                         match = {
                             id: savedM.id || `shape_${savedM.shapeType}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                             name: savedM.name || savedM.shapeType,
@@ -3432,8 +3586,8 @@ function createStudioWidget(node) {
                                 roundToStep(THREE.MathUtils.radToDeg(match.object.rotation.z), 0.1),
                             ];
                         }
-                        if (typeof savedM.scale === "number") {
-                            match.scale = Math.max(0.1, roundToStep(savedM.scale, 0.1));
+                        if (savedM.scale !== undefined && savedM.scale !== null) {
+                            match.scale = normalizeScaleVec(savedM.scale);
                         }
                         if (typeof savedM.animEnabled === "boolean") {
                             match.animEnabled = savedM.animEnabled;
@@ -3987,39 +4141,68 @@ app.registerExtension({
             const nodeRef = this;
             sanitizeNullNodeProps(nodeRef);
 
+            const PROP_SIZE_KEY = "c3d_window_size";
             let isApplying = false;
-            let isDraggingResize = false;
-            let lastAppliedKey = "";
+            let isPointerDown = false;
+            let userHasResized = false;
+            let suppressSaveUntil = performance.now() + 900;
+            let desiredSize = null;
+            let lastRecordedSize = null;
+            const pendingRestoreTimers = [];
+
+            const clearRestoreTimers = () => {
+                while (pendingRestoreTimers.length > 0) {
+                    window.clearTimeout(pendingRestoreTimers.pop());
+                }
+            };
 
             const getClampedSize = (rawSize) => {
                 if (!isSizeArrayLike(rawSize)) return null;
                 const w = Number(rawSize[0]);
                 const h = Number(rawSize[1]);
                 if (!Number.isFinite(w) || !Number.isFinite(h)) return null;
-                // Clamp to sane bounds so an accidental drag or DOM measurement can never grow infinitely
                 const cw = Math.max(480, Math.min(2600, Math.round(w)));
                 const ch = Math.max(520, Math.min(2200, Math.round(h)));
                 return [cw, ch];
             };
 
-            const applySizeOnce = (target) => {
+            const sameSize = (a, b, tol = 2) => {
+                if (!a || !b) return false;
+                return Math.abs(a[0] - b[0]) <= tol && Math.abs(a[1] - b[1]) <= tol;
+            };
+
+            const persistNodeSize = (rawSize) => {
+                if (!isLiveGraphNode(nodeRef)) return;
+                const clamped = getClampedSize(rawSize);
+                if (!clamped) return;
+                if (sameSize(lastRecordedSize, clamped, 1)) return;
+                lastRecordedSize = [...clamped];
+                desiredSize = [...clamped];
+                if (!nodeRef.properties || typeof nodeRef.properties !== "object") {
+                    nodeRef.properties = {};
+                }
+                nodeRef.properties[PROP_SIZE_KEY] = [...clamped];
+                saveWindowSize(clamped);
+            };
+
+            const applyTargetSize = (target) => {
                 const clamped = getClampedSize(target);
                 if (!clamped) return;
                 const [sw, sh] = clamped;
-                const key = `${sw}x${sh}`;
-                const curW = Math.round(nodeRef.size?.[0] || 0);
-                const curH = Math.round(nodeRef.size?.[1] || 0);
-
-                if (lastAppliedKey === key && Math.abs(curW - sw) <= 2 && Math.abs(curH - sh) <= 2) {
-                    return;
+                desiredSize = [sw, sh];
+                lastRecordedSize = [sw, sh];
+                if (!nodeRef.properties || typeof nodeRef.properties !== "object") {
+                    nodeRef.properties = {};
                 }
-                if (Math.abs(curW - sw) <= 2 && Math.abs(curH - sh) <= 2) {
-                    lastAppliedKey = key;
+                nodeRef.properties[PROP_SIZE_KEY] = [sw, sh];
+
+                const cur = getClampedSize(nodeRef.size);
+                if (sameSize(cur, clamped, 2)) {
+                    window.requestAnimationFrame(() => nodeRef._c3dResizeViewport?.());
                     return;
                 }
 
                 isApplying = true;
-                lastAppliedKey = key;
                 try {
                     if (isSizeArrayLike(nodeRef.size)) {
                         nodeRef.size[0] = sw;
@@ -4031,80 +4214,111 @@ app.registerExtension({
                 } finally {
                     window.setTimeout(() => {
                         isApplying = false;
-                    }, 80);
+                    }, 100);
                 }
             };
 
-            const restoreSaved = () => {
-                const saved = loadSavedWindowSize();
-                if (saved) {
-                    applySizeOnce(saved);
+            const scheduleRestore = (target) => {
+                const clamped = getClampedSize(target);
+                if (!clamped) return;
+                clearRestoreTimers();
+                applyTargetSize(clamped);
+                for (const delay of [60, 180, 420]) {
+                    const tid = window.setTimeout(() => {
+                        if (!userHasResized && !isPointerDown && desiredSize) {
+                            applyTargetSize(desiredSize);
+                        }
+                    }, delay);
+                    pendingRestoreTimers.push(tid);
                 }
             };
 
-            // Initial size on creation (saved if present, else default)
+            const checkAndCommitUserResize = (candidateSize = null) => {
+                if (isApplying || performance.now() < suppressSaveUntil) return;
+                if (!isLiveGraphNode(nodeRef)) return;
+                const clamped = getClampedSize(candidateSize || nodeRef.size);
+                if (!clamped) return;
+                if (lastRecordedSize && sameSize(lastRecordedSize, clamped, 3)) return;
+                userHasResized = true;
+                clearRestoreTimers();
+                persistNodeSize(clamped);
+            };
+
+            // Initial size on creation (saved in localStorage if present, else default)
             const initialSaved = loadSavedWindowSize();
-            applySizeOnce(initialSaved || DEFAULT_WINDOW_SIZE);
+            desiredSize = initialSaved ? [...initialSaved] : [...DEFAULT_WINDOW_SIZE];
+            applyTargetSize(desiredSize);
 
             // Hook onConfigure synchronously before async Three.js load
             const origOnConfigure = nodeRef.onConfigure;
             nodeRef.onConfigure = function (info) {
                 const r = origOnConfigure?.apply(this, arguments);
                 sanitizeNullNodeProps(this);
-                const saved = loadSavedWindowSize();
-                if (saved) {
-                    if (info && isSizeArrayLike(info.size)) {
-                        info.size[0] = saved[0];
-                        info.size[1] = saved[1];
-                    }
-                    lastAppliedKey = "";
-                    applySizeOnce(saved);
-                    window.setTimeout(() => restoreSaved(), 120);
+                userHasResized = false;
+                suppressSaveUntil = performance.now() + 900;
+
+                const propSize = getClampedSize(info?.properties?.[PROP_SIZE_KEY] || this.properties?.[PROP_SIZE_KEY]);
+                const infoSize = getClampedSize(info?.size);
+                const lsSize = loadSavedWindowSize();
+                // Prefer workflow-saved size (properties or non-default info.size), else localStorage, else default
+                const isInfoDefaultLike = infoSize && sameSize(infoSize, DEFAULT_WINDOW_SIZE, 4);
+                const chosen = propSize || (infoSize && !isInfoDefaultLike ? infoSize : null) || lsSize || infoSize || DEFAULT_WINDOW_SIZE;
+
+                if (info && isSizeArrayLike(info.size)) {
+                    info.size[0] = chosen[0];
+                    info.size[1] = chosen[1];
                 }
+                scheduleRestore(chosen);
                 return r;
             };
 
             const origOnSerialize = nodeRef.onSerialize;
             nodeRef.onSerialize = function (o) {
                 sanitizeNullNodeProps(this);
-                return origOnSerialize?.apply(this, arguments);
-            };
-
-            // Track manual resize gesture cleanly (no interval polling that fights user drag!)
-            const onDown = (e) => {
-                if (e.button === 0 || e.button === undefined) {
-                    isDraggingResize = true;
-                }
-            };
-
-            const onUp = () => {
-                if (!isDraggingResize) return;
-                isDraggingResize = false;
-                if (!isApplying && isSizeArrayLike(nodeRef.size)) {
-                    const clamped = getClampedSize(nodeRef.size);
-                    if (clamped) {
-                        saveWindowSize(clamped);
-                        lastAppliedKey = `${clamped[0]}x${clamped[1]}`;
+                const r = origOnSerialize?.apply(this, arguments);
+                const cur = getClampedSize(this.size) || desiredSize;
+                if (cur && o && typeof o === "object") {
+                    if (isSizeArrayLike(o.size)) {
+                        o.size[0] = cur[0];
+                        o.size[1] = cur[1];
+                    } else {
+                        o.size = [...cur];
                     }
+                    if (!o.properties || typeof o.properties !== "object") {
+                        o.properties = {};
+                    }
+                    o.properties[PROP_SIZE_KEY] = [...cur];
                 }
-                window.requestAnimationFrame(() => nodeRef._c3dResizeViewport?.());
+                return r;
             };
 
-            window.addEventListener("pointerdown", onDown, true);
-            window.addEventListener("mousedown", onDown, true);
-            window.addEventListener("pointerup", onUp, true);
-            window.addEventListener("mouseup", onUp, true);
+            const onPointerDown = (e) => {
+                if (e.button === 0 || e.button === undefined) {
+                    isPointerDown = true;
+                }
+            };
+
+            const onPointerUp = () => {
+                if (!isPointerDown) return;
+                // Delay clearing isPointerDown slightly so LiteGraph/Vue's own pointerup/onResize finishes first
+                window.setTimeout(() => {
+                    checkAndCommitUserResize(nodeRef.size);
+                    isPointerDown = false;
+                    window.requestAnimationFrame(() => nodeRef._c3dResizeViewport?.());
+                }, 60);
+            };
+
+            window.addEventListener("pointerdown", onPointerDown, true);
+            window.addEventListener("mousedown", onPointerDown, true);
+            window.addEventListener("pointerup", onPointerUp, false);
+            window.addEventListener("mouseup", onPointerUp, false);
 
             const origOnResize = nodeRef.onResize;
             nodeRef.onResize = function (size) {
                 const r = origOnResize?.apply(this, arguments);
-                if (isDraggingResize && !isApplying) {
-                    const candidate = isSizeArrayLike(size) ? size : this.size;
-                    const clamped = getClampedSize(candidate);
-                    if (clamped) {
-                        saveWindowSize(clamped);
-                        lastAppliedKey = `${clamped[0]}x${clamped[1]}`;
-                    }
+                const candidate = isSizeArrayLike(size) ? size : this.size;
+                if (isPointerDown || performance.now() >= suppressSaveUntil) {
+                    checkAndCommitUserResize(candidate);
                 }
                 window.requestAnimationFrame(() => this._c3dResizeViewport?.());
                 return r;
@@ -4112,16 +4326,20 @@ app.registerExtension({
 
             loadThree().then(() => {
                 createStudioWidget(nodeRef);
-                restoreSaved();
+                suppressSaveUntil = performance.now() + 700;
+                if (!userHasResized && desiredSize) {
+                    scheduleRestore(desiredSize);
+                }
                 window.requestAnimationFrame(() => nodeRef._c3dResizeViewport?.());
             });
 
             const prevRemoved = nodeRef.onRemoved;
             nodeRef.onRemoved = function () {
-                window.removeEventListener("pointerdown", onDown, true);
-                window.removeEventListener("mousedown", onDown, true);
-                window.removeEventListener("pointerup", onUp, true);
-                window.removeEventListener("mouseup", onUp, true);
+                clearRestoreTimers();
+                window.removeEventListener("pointerdown", onPointerDown, true);
+                window.removeEventListener("mousedown", onPointerDown, true);
+                window.removeEventListener("pointerup", onPointerUp, false);
+                window.removeEventListener("mouseup", onPointerUp, false);
                 return prevRemoved?.apply(this, arguments);
             };
 
